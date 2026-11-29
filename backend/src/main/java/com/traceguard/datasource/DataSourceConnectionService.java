@@ -53,6 +53,16 @@ public class DataSourceConnectionService {
     }
 
     public ConnectionValidationResponse validate(ConnectionValidationRequest request) {
+        return withReadOnlyConnection(request, connection -> {
+            try (Statement statement = connection.createStatement()) {
+                statement.setQueryTimeout(5);
+                statement.execute("SELECT 1");
+            }
+            return new ConnectionValidationResponse(true, "mysql", request.host(), request.database(), "Connection successful");
+        });
+    }
+
+    <T> T withReadOnlyConnection(ConnectionValidationRequest request, ReadOnlyConnectionWork<T> work) {
         long startedAt = System.nanoTime();
         if (!"mysql".equalsIgnoreCase(request.engine())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported database engine");
@@ -87,12 +97,9 @@ public class DataSourceConnectionService {
         try (attempt;
                 Connection connection = connectionFactory.connect(request)) {
             connection.setReadOnly(true);
-            try (Statement statement = connection.createStatement()) {
-                statement.setQueryTimeout(5);
-                statement.execute("SELECT 1");
-            }
+            T result = work.apply(connection);
             if (attempt.timedOut()) throw new ResponseStatusException(HttpStatus.GATEWAY_TIMEOUT, "Target validation timed out");
-            return new ConnectionValidationResponse(true, "mysql", request.host(), request.database(), "Connection successful");
+            return result;
         } catch (SQLException exception) {
             if (attempt.timedOut()) throw new ResponseStatusException(HttpStatus.GATEWAY_TIMEOUT, "Target validation timed out");
             throw safeDatabaseError(exception);
@@ -108,5 +115,10 @@ public class DataSourceConnectionService {
         if ("08001".equals(state) || "08S01".equals(state) || "HYT00".equals(state) || "HY000".equals(state))
             return new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Could not connect to the target database");
         return new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Target database validation failed");
+    }
+
+    @FunctionalInterface
+    interface ReadOnlyConnectionWork<T> {
+        T apply(Connection connection) throws SQLException;
     }
 }

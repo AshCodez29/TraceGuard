@@ -17,15 +17,17 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.RequestBodyAdviceAdapter;
 
-@RestControllerAdvice(assignableTypes = DataSourceController.class)
+@RestControllerAdvice(assignableTypes = {DataSourceController.class, SchemaDiscoveryController.class})
 public class DataSourceApiAdvice extends RequestBodyAdviceAdapter {
     public static final int MAX_BODY_BYTES = 2048;
 
     @Override
     public boolean supports(MethodParameter parameter, Type targetType,
             Class<? extends HttpMessageConverter<?>> converterType) {
-        return parameter.getContainingClass() == DataSourceController.class
-                && parameter.getParameterType() == ConnectionValidationRequest.class;
+        return (parameter.getContainingClass() == DataSourceController.class
+                || parameter.getContainingClass() == SchemaDiscoveryController.class)
+                && (parameter.getParameterType() == ConnectionValidationRequest.class
+                        || parameter.getParameterType() == SchemaDiscoveryRequest.class);
     }
 
     @Override
