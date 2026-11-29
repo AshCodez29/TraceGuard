@@ -13,6 +13,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,12 +52,12 @@ class SchemaDiscoveryServiceTest {
         when(metadata.getTables(eq("sales"), isNull(), eq("%"), any(String[].class)))
                 .thenReturn(rows(row("TABLE_NAME", "orders", "TABLE_TYPE", "TABLE"),
                         row("TABLE_NAME", "order_lines", "TABLE_TYPE", "TABLE")));
-        when(metadata.getColumns("sales", null, "orders", "%")).thenReturn(rows(
+        when(metadata.getColumns("sales", null, "orders", "%")).thenReturn(columnsFor("orders",
                 column("order_id", "bigint", Types.BIGINT, 20, 0, DatabaseMetaData.columnNoNulls, null, 1, "YES", "NO"),
                 column("order_version", "int", Types.INTEGER, 10, 0, DatabaseMetaData.columnNoNulls, null, 2, "NO", "NO"),
                 column("note", "varchar", Types.VARCHAR, 80, null, DatabaseMetaData.columnNullable, "new", 3, "NO", "NO"),
                 column("opaque", "vendor_special", 9001, 4, null, DatabaseMetaData.columnNullableUnknown, null, 4, "NO", "NO")));
-        when(metadata.getColumns("sales", null, "order_lines", "%")).thenReturn(rows(
+        when(metadata.getColumns("sales", null, "order_lines", "%")).thenReturn(columnsFor("order_lines",
                 column("order_id", "bigint", Types.BIGINT, 20, 0, DatabaseMetaData.columnNoNulls, null, 1, "NO", "NO"),
                 column("order_version", "int", Types.INTEGER, 10, 0, DatabaseMetaData.columnNoNulls, null, 2, "NO", "NO"),
                 column("line_no", "smallint", Types.SMALLINT, 5, 0, DatabaseMetaData.columnNoNulls, null, 3, "NO", "NO")));
@@ -119,6 +120,178 @@ class SchemaDiscoveryServiceTest {
         assertEquals(413, exception.getStatusCode().value());
     }
 
+    @Test
+    void escapesJdbcWildcardCharactersAndKeepsOnlyColumnsFromExactTable() throws Exception {
+        List<String> tableNames = List.of("line_items", "lineXitems", "line%items", "lineABCitems");
+        when(metadata.getSearchStringEscape()).thenReturn("\\");
+        when(metadata.getTables(eq("sales"), isNull(), eq("%"), any(String[].class)))
+                .thenReturn(rows(tableNames.stream().map(name -> row("TABLE_NAME", name, "TABLE_TYPE", "TABLE"))
+                        .toArray(Map[]::new)));
+        List<Map<String, Object>> allColumns = new ArrayList<>();
+        for (String name : tableNames) {
+            allColumns.add(withTable(name, column("only_" + name, "int", Types.INTEGER, 10, 0,
+                    DatabaseMetaData.columnNoNulls, null, 1, "NO", "NO")));
+            stubEmptyMetadata(name);
+        }
+        when(metadata.getColumns(eq("sales"), isNull(), anyString(), eq("%"))).thenAnswer(invocation -> {
+            String pattern = invocation.getArgument(2);
+            List<Map<String, Object>> matches = allColumns.stream()
+                    .filter(candidate -> jdbcPatternMatches((String) candidate.get("TABLE_NAME"), pattern, "\\"))
+                    .toList();
+            return rows(matches.toArray(Map[]::new));
+        });
+
+        SchemaDiscoveryResponse response = service.discover(request);
+
+        assertEquals(List.of("only_line_items"), table(response, "line_items").columns().stream()
+                .map(SchemaDiscoveryResponse.ColumnMetadata::name).toList());
+        assertEquals(List.of("only_line%items"), table(response, "line%items").columns().stream()
+                .map(SchemaDiscoveryResponse.ColumnMetadata::name).toList());
+        verify(metadata).getColumns("sales", null, "line\\_items", "%");
+        verify(metadata).getColumns("sales", null, "line\\%items", "%");
+    }
+
+    @Test
+    void unusableJdbcEscapeFallsBackToPatternQueryAndFiltersOtherMatchedTables() throws Exception {
+        List<String> tableNames = List.of("line_items", "lineXitems", "line%items", "lineABCitems");
+        when(metadata.getSearchStringEscape()).thenReturn("");
+        when(metadata.getTables(eq("sales"), isNull(), eq("%"), any(String[].class)))
+                .thenReturn(rows(tableNames.stream().map(name -> row("TABLE_NAME", name, "TABLE_TYPE", "TABLE"))
+                        .toArray(Map[]::new)));
+        List<Map<String, Object>> allColumns = new ArrayList<>();
+        for (String name : tableNames) {
+            allColumns.add(withTable(name, column("only_" + name, "int", Types.INTEGER, 10, 0,
+                    DatabaseMetaData.columnNoNulls, null, 1, "NO", "NO")));
+            stubEmptyMetadata(name);
+        }
+        when(metadata.getColumns(eq("sales"), isNull(), anyString(), eq("%"))).thenAnswer(invocation -> {
+            String pattern = invocation.getArgument(2);
+            List<Map<String, Object>> matches = allColumns.stream()
+                    .filter(candidate -> jdbcPatternMatches((String) candidate.get("TABLE_NAME"), pattern, ""))
+                    .toList();
+            return rows(matches.toArray(Map[]::new));
+        });
+
+        SchemaDiscoveryResponse response = service.discover(request);
+
+        assertEquals(List.of("only_line_items"), table(response, "line_items").columns().stream()
+                .map(SchemaDiscoveryResponse.ColumnMetadata::name).toList());
+        assertEquals(List.of("only_line%items"), table(response, "line%items").columns().stream()
+                .map(SchemaDiscoveryResponse.ColumnMetadata::name).toList());
+    }
+
+    @Test
+    void preservesNamedAndUnambiguousUnnamedForeignKeyRelationships() throws Exception {
+        when(metadata.getTables(eq("sales"), isNull(), eq("%"), any(String[].class)))
+                .thenReturn(rows(row("TABLE_NAME", "child", "TABLE_TYPE", "TABLE")));
+        when(metadata.getColumns("sales", null, "child", "%")).thenReturn(columnsFor("child"));
+        when(metadata.getPrimaryKeys("sales", null, "child")).thenReturn(rows());
+        when(metadata.getIndexInfo("sales", null, "child", false, false)).thenReturn(rows());
+        when(metadata.getImportedKeys("sales", null, "child")).thenReturn(rows(
+                fk("named_single", "child", "parent_one", "one_id", "id", 1),
+                fk("named_pair", "child", "parent_pair", "pair_b", "id_b", 2),
+                fk("named_pair", "child", "parent_pair", "pair_a", "id_a", 1),
+                fk(null, "child", "parent_pair", "unnamed_b", "id_b", 2),
+                fk(null, "child", "parent_pair", "unnamed_a", "id_a", 1),
+                fk(null, "child", "parent_two", "other_id", "id", 1),
+                fk(null, "child", "parent_three", "third_id", "id", 1)));
+
+        SchemaDiscoveryResponse response = service.discover(request);
+
+        assertEquals(5, response.relationships().size());
+        SchemaDiscoveryResponse.RelationshipMetadata namedSingle = relationship(response, "named_single");
+        assertEquals("child", namedSingle.table());
+        assertEquals("parent_one", namedSingle.referencedTable());
+        assertEquals(List.of("one_id"), childColumns(namedSingle));
+        SchemaDiscoveryResponse.RelationshipMetadata namedPair = relationship(response, "named_pair");
+        assertEquals(List.of("pair_a", "pair_b"), childColumns(namedPair));
+        assertEquals(List.of(1, 2), keySequences(namedPair));
+        SchemaDiscoveryResponse.RelationshipMetadata unnamedPair = relationshipTo(response, "parent_pair", 2);
+        assertEquals(List.of("unnamed_a", "unnamed_b"), childColumns(unnamedPair));
+        assertEquals(List.of(1, 2), keySequences(unnamedPair));
+        assertEquals("parent_two", relationshipTo(response, "parent_two", 1).referencedTable());
+        assertEquals("parent_three", relationshipTo(response, "parent_three", 1).referencedTable());
+    }
+
+    @Test
+    void keepsAmbiguousOrIncompleteUnnamedForeignKeyRowsSeparate() throws Exception {
+        when(metadata.getTables(eq("sales"), isNull(), eq("%"), any(String[].class)))
+                .thenReturn(rows(row("TABLE_NAME", "child", "TABLE_TYPE", "TABLE")));
+        when(metadata.getColumns("sales", null, "child", "%")).thenReturn(columnsFor("child"));
+        when(metadata.getPrimaryKeys("sales", null, "child")).thenReturn(rows());
+        when(metadata.getIndexInfo("sales", null, "child", false, false)).thenReturn(rows());
+        when(metadata.getImportedKeys("sales", null, "child")).thenReturn(rows(
+                fk(null, "child", "same_parent", "first_one", "id", 1),
+                fk(null, "child", "same_parent", "second_one", "id", 1),
+                fk(null, "child", "same_parent", "second_two", "id2", 2),
+                fk(null, "child", "incomplete_parent", "missing_ref", null, 2)));
+
+        SchemaDiscoveryResponse response = service.discover(request);
+
+        assertEquals(4, response.relationships().size());
+        assertTrue(response.relationships().stream().allMatch(item -> item.columns().size() == 1));
+        assertEquals(3, response.relationships().stream()
+                .filter(item -> "same_parent".equals(item.referencedTable())).count());
+        SchemaDiscoveryResponse.RelationshipMetadata incomplete = relationshipTo(response, "incomplete_parent", 1);
+        assertEquals("missing_ref", incomplete.columns().get(0).columnName());
+        assertNull(incomplete.columns().get(0).referencedColumn());
+    }
+
+    private void stubEmptyMetadata(String table) throws Exception {
+        when(metadata.getPrimaryKeys("sales", null, table)).thenReturn(rows());
+        when(metadata.getIndexInfo("sales", null, table, false, false)).thenReturn(rows());
+        when(metadata.getImportedKeys("sales", null, table)).thenReturn(rows());
+    }
+
+    private ResultSet columnsFor(String table, Map<String, Object>... columns) {
+        return rows(Arrays.stream(columns).map(column -> withTable(table, column)).toArray(Map[]::new));
+    }
+
+    private static Map<String, Object> withTable(String table, Map<String, Object> values) {
+        Map<String, Object> copy = new HashMap<>(values);
+        copy.put("TABLE_NAME", table);
+        return copy;
+    }
+
+    private static SchemaDiscoveryResponse.TableMetadata table(SchemaDiscoveryResponse response, String name) {
+        return response.tables().stream().filter(candidate -> candidate.name().equals(name)).findFirst().orElseThrow();
+    }
+
+    private static SchemaDiscoveryResponse.RelationshipMetadata relationship(SchemaDiscoveryResponse response, String name) {
+        return response.relationships().stream().filter(candidate -> name.equals(candidate.name())).findFirst().orElseThrow();
+    }
+
+    private static SchemaDiscoveryResponse.RelationshipMetadata relationshipTo(SchemaDiscoveryResponse response,
+            String parent, int columnCount) {
+        return response.relationships().stream().filter(candidate -> parent.equals(candidate.referencedTable())
+                && candidate.columns().size() == columnCount).findFirst().orElseThrow();
+    }
+
+    private static List<String> childColumns(SchemaDiscoveryResponse.RelationshipMetadata relationship) {
+        return relationship.columns().stream().map(SchemaDiscoveryResponse.RelationshipColumnMetadata::columnName).toList();
+    }
+
+    private static List<Integer> keySequences(SchemaDiscoveryResponse.RelationshipMetadata relationship) {
+        return relationship.columns().stream().map(SchemaDiscoveryResponse.RelationshipColumnMetadata::ordinalPosition).toList();
+    }
+
+    private static boolean jdbcPatternMatches(String value, String pattern, String escape) {
+        StringBuilder regex = new StringBuilder("^");
+        for (int i = 0; i < pattern.length();) {
+            if (!escape.isEmpty() && pattern.startsWith(escape, i) && i + escape.length() < pattern.length()) {
+                i += escape.length();
+                regex.append(java.util.regex.Pattern.quote(pattern.substring(i, i + 1)));
+                i++;
+            } else {
+                char character = pattern.charAt(i++);
+                if (character == '%') regex.append(".*");
+                else if (character == '_') regex.append('.');
+                else regex.append(java.util.regex.Pattern.quote(String.valueOf(character)));
+            }
+        }
+        return value.matches(regex.append('$').toString());
+    }
+
     private ResultSet rows(Map<String, Object>... rows) {
         List<Map<String, Object>> values = List.of(rows);
         TrackedResultSet tracked = new TrackedResultSet(values);
@@ -137,6 +310,15 @@ class SchemaDiscoveryServiceTest {
         return row("COLUMN_NAME", name, "TYPE_NAME", type, "DATA_TYPE", jdbcType, "COLUMN_SIZE", size,
                 "DECIMAL_DIGITS", decimals, "NULLABLE", nullable, "COLUMN_DEF", defaultValue,
                 "ORDINAL_POSITION", ordinal, "IS_AUTOINCREMENT", autoIncrement, "IS_GENERATEDCOLUMN", generated);
+    }
+
+    private static Map<String, Object> fk(String name, String child, String parent, String column,
+            String referencedColumn, int sequence) {
+        return row("FK_NAME", name, "FKTABLE_NAME", child, "FKTABLE_CAT", "sales", "FKTABLE_SCHEM", null,
+                "PKTABLE_CAT", "sales", "PKTABLE_SCHEM", null, "PKTABLE_NAME", parent,
+                "FKCOLUMN_NAME", column, "PKCOLUMN_NAME", referencedColumn, "KEY_SEQ", sequence,
+                "UPDATE_RULE", DatabaseMetaData.importedKeyNoAction, "DELETE_RULE", DatabaseMetaData.importedKeyCascade,
+                "DEFERRABILITY", DatabaseMetaData.importedKeyNotDeferrable);
     }
 
     private static Map<String, Object> fk(int sequence, String column, String referencedColumn) {

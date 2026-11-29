@@ -73,9 +73,13 @@ public class SchemaDiscoveryService {
     private List<SchemaDiscoveryResponse.ColumnMetadata> columns(DatabaseMetaData metadata, String database,
             String table, int[] entryCount) throws SQLException {
         List<SchemaDiscoveryResponse.ColumnMetadata> columns = new ArrayList<>();
-        try (ResultSet rows = metadata.getColumns(database, null, table, "%")) {
+        String escape = metadata.getSearchStringEscape();
+        String tablePattern = escapePattern(table, escape);
+        try (ResultSet rows = metadata.getColumns(database, null, tablePattern, "%")) {
             while (rows.next()) {
                 count(entryCount);
+                String returnedTable = rows.getString("TABLE_NAME");
+                if (!sameTableName(metadata, table, returnedTable)) continue;
                 int nullableCode = rows.getInt("NULLABLE");
                 Boolean nullable = rows.wasNull() || nullableCode == DatabaseMetaData.columnNullableUnknown
                         ? null : nullableCode != DatabaseMetaData.columnNoNulls;
@@ -134,7 +138,9 @@ public class SchemaDiscoveryService {
         try (ResultSet rows = metadata.getImportedKeys(database, null, table)) {
             while (rows.next()) {
                 count(entryCount);
-                rowsFound.add(new FkRow(rows.getString("FK_NAME"), table,
+                String childTable = rows.getString("FKTABLE_NAME");
+                if (childTable == null || childTable.isBlank()) childTable = table;
+                rowsFound.add(new FkRow(rows.getString("FK_NAME"), childTable,
                         rows.getString("PKTABLE_CAT"), rows.getString("PKTABLE_SCHEM"), rows.getString("PKTABLE_NAME"),
                         rows.getString("FKCOLUMN_NAME"), rows.getString("PKCOLUMN_NAME"), nullableInt(rows, "KEY_SEQ"),
                         nullableInt(rows, "UPDATE_RULE"), nullableInt(rows, "DELETE_RULE"), nullableInt(rows, "DEFERRABILITY")));
@@ -144,25 +150,73 @@ public class SchemaDiscoveryService {
     }
 
     private List<SchemaDiscoveryResponse.RelationshipMetadata> relationships(List<FkRow> rows, int[] entryCount) {
-        Map<String, List<FkRow>> groups = new LinkedHashMap<>();
-        int unnamed = 0;
+        Map<NamedForeignKey, List<FkRow>> namedGroups = new LinkedHashMap<>();
+        Map<UnnamedForeignKey, List<FkRow>> unnamedGroups = new LinkedHashMap<>();
+        List<FkRow> ungrouped = new ArrayList<>();
         for (FkRow row : rows) {
-            String key = row.table + "\u0000" + (row.name == null ? "unnamed-" + unnamed++ : row.name);
-            groups.computeIfAbsent(key, ignored -> new ArrayList<>()).add(row);
+            if (row.name != null && !row.name.isBlank()) {
+                namedGroups.computeIfAbsent(new NamedForeignKey(row.table, row.name, parentOf(row), row.updateRule,
+                        row.deleteRule, row.deferrability), ignored -> new ArrayList<>()).add(row);
+            } else if (row.hasCompleteUnnamedKey()) {
+                unnamedGroups.computeIfAbsent(new UnnamedForeignKey(row.table, parentOf(row), row.updateRule,
+                        row.deleteRule, row.deferrability), ignored -> new ArrayList<>()).add(row);
+            } else {
+                ungrouped.add(row);
+            }
         }
         List<SchemaDiscoveryResponse.RelationshipMetadata> result = new ArrayList<>();
-        for (List<FkRow> group : groups.values()) {
-            group.sort(Comparator.comparing(FkRow::sequence, Comparator.nullsLast(Integer::compareTo)));
-            FkRow first = group.get(0);
-            List<SchemaDiscoveryResponse.RelationshipColumnMetadata> columns = group.stream()
-                    .map(row -> new SchemaDiscoveryResponse.RelationshipColumnMetadata(row.sequence, row.column, row.referencedColumn)).toList();
-            count(entryCount);
-            result.add(new SchemaDiscoveryResponse.RelationshipMetadata(first.name, first.table,
-                    first.referencedDatabase(), first.referencedTable, columns, first.updateRule, first.deleteRule, first.deferrability));
+        namedGroups.values().forEach(group -> result.add(toRelationship(group, entryCount)));
+        for (List<FkRow> candidates : unnamedGroups.values()) {
+            candidates.sort(Comparator.comparing(FkRow::sequence));
+            if (isUnambiguousComposite(candidates)) result.add(toRelationship(candidates, entryCount));
+            else for (FkRow row : candidates) result.add(toRelationship(List.of(row), entryCount));
         }
+        for (FkRow row : ungrouped) result.add(toRelationship(List.of(row), entryCount));
         result.sort(Comparator.comparing(SchemaDiscoveryResponse.RelationshipMetadata::table, String.CASE_INSENSITIVE_ORDER)
                 .thenComparing(r -> r.name() == null ? "" : r.name(), String.CASE_INSENSITIVE_ORDER));
         return result;
+    }
+
+    private static SchemaDiscoveryResponse.RelationshipMetadata toRelationship(List<FkRow> group, int[] entryCount) {
+        List<FkRow> ordered = new ArrayList<>(group);
+        ordered.sort(Comparator.comparing(FkRow::sequence, Comparator.nullsLast(Integer::compareTo)));
+        FkRow first = ordered.get(0);
+        List<SchemaDiscoveryResponse.RelationshipColumnMetadata> columns = ordered.stream()
+                .map(row -> new SchemaDiscoveryResponse.RelationshipColumnMetadata(row.sequence, row.column,
+                        row.referencedColumn)).toList();
+        count(entryCount);
+        return new SchemaDiscoveryResponse.RelationshipMetadata(first.name, first.table, first.referencedDatabase(),
+                first.referencedTable, columns, first.updateRule, first.deleteRule, first.deferrability);
+    }
+
+    private static boolean isUnambiguousComposite(List<FkRow> candidates) {
+        // Without FK_NAME, only a complete 1..N sequence for one child, parent, and rule set is
+        // evidence of a composite FK. Gaps, duplicate sequence numbers, or incomplete rows stay
+        // separate. If a driver omits rows so unrelated keys resemble one complete sequence,
+        // JDBC metadata has no remaining identifier to distinguish them.
+        if (candidates.size() < 2) return false;
+        for (int i = 0; i < candidates.size(); i++) {
+            if (candidates.get(i).sequence != i + 1) return false;
+        }
+        return true;
+    }
+
+    private static ParentKey parentOf(FkRow row) {
+        return new ParentKey(row.referencedCatalog, row.referencedSchema, row.referencedTable);
+    }
+
+    private static String escapePattern(String table, String escape) {
+        if (table == null || escape == null || escape.isBlank() || escape.indexOf('%') >= 0
+                || escape.indexOf('_') >= 0 || escape.chars().anyMatch(Character::isISOControl)) return table;
+        return table.replace(escape, escape + escape).replace("%", escape + "%").replace("_", escape + "_");
+    }
+
+    private static boolean sameTableName(DatabaseMetaData metadata, String expected, String actual) throws SQLException {
+        if (expected == null || actual == null) return false;
+        if (expected.equals(actual)) return true;
+        boolean caseInsensitive = metadata.storesLowerCaseIdentifiers() || metadata.storesUpperCaseIdentifiers()
+                || metadata.storesMixedCaseIdentifiers();
+        return caseInsensitive && expected.equalsIgnoreCase(actual);
     }
 
     private static Integer nullableInt(ResultSet rows, String column) throws SQLException {
@@ -200,10 +254,21 @@ public class SchemaDiscoveryService {
         throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, "Discovered schema exceeds the metadata limit");
     }
 
+    private record ParentKey(String catalog, String schema, String table) {}
+    private record NamedForeignKey(String childTable, String name, ParentKey parent, Integer updateRule,
+            Integer deleteRule, Integer deferrability) {}
+    private record UnnamedForeignKey(String childTable, ParentKey parent, Integer updateRule,
+            Integer deleteRule, Integer deferrability) {}
+
     private record FkRow(String name, String table, String referencedCatalog, String referencedSchema,
             String referencedTable, String column, String referencedColumn, Integer sequence,
             Integer updateRule, Integer deleteRule, Integer deferrability) {
         String referencedDatabase() { return referencedCatalog == null ? referencedSchema : referencedCatalog; }
+        boolean hasCompleteUnnamedKey() {
+            return table != null && !table.isBlank() && referencedTable != null && !referencedTable.isBlank()
+                    && column != null && !column.isBlank() && referencedColumn != null && !referencedColumn.isBlank()
+                    && sequence != null && sequence > 0;
+        }
     }
 
     private record IndexColumnRow(Integer position, String name, String direction) {}
