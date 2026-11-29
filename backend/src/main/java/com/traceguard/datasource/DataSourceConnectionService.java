@@ -6,7 +6,10 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
@@ -16,50 +19,83 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 public class DataSourceConnectionService {
     private final MysqlConnectionFactory connectionFactory;
+    private final TargetAddressResolver resolver;
     private final Set<String> allowedHosts;
+    private final Set<TargetNetwork> allowedNetworks;
+    private final Set<Integer> allowedPorts;
+    private final long validationTimeoutMs;
 
-    public DataSourceConnectionService(MysqlConnectionFactory connectionFactory,
-            @Value("${traceguard.allowed-target-hosts:}") String configuredHosts) {
+    public DataSourceConnectionService(MysqlConnectionFactory connectionFactory, TargetAddressResolver resolver,
+            @Value("${traceguard.allowed-target-hosts:}") String configuredHosts,
+            @Value("${traceguard.allowed-target-cidrs:}") String configuredCidrs,
+            @Value("${traceguard.allowed-target-ports:}") String configuredPorts,
+            @Value("${traceguard.validation-timeout-ms:12000}") long validationTimeoutMs) {
         this.connectionFactory = connectionFactory;
+        this.resolver = resolver;
         this.allowedHosts = Arrays.stream(configuredHosts.split(","))
-                .map(String::trim).filter(host -> !host.isEmpty()).map(String::toLowerCase).collect(Collectors.toUnmodifiableSet());
+                .map(String::trim).filter(host -> !host.isEmpty()).map(host -> host.toLowerCase(Locale.ROOT)).collect(Collectors.toUnmodifiableSet());
+        this.allowedNetworks = Arrays.stream(configuredCidrs.split(","))
+                .map(String::trim).filter(cidr -> !cidr.isEmpty()).map(TargetNetwork::parse).collect(Collectors.toUnmodifiableSet());
+        this.allowedPorts = Arrays.stream(configuredPorts.split(","))
+                .map(String::trim).filter(port -> !port.isEmpty()).map(DataSourceConnectionService::parsePort).collect(Collectors.toUnmodifiableSet());
+        if (validationTimeoutMs < 1 || validationTimeoutMs > 60000) throw new IllegalArgumentException("Validation timeout must be between 1 and 60000 ms");
+        this.validationTimeoutMs = validationTimeoutMs;
+    }
+
+    private static Integer parsePort(String value) {
+        try {
+            int port = Integer.parseInt(value);
+            if (port < 1 || port > 65535) throw new IllegalArgumentException();
+            return port;
+        } catch (IllegalArgumentException invalid) {
+            throw new IllegalArgumentException("Invalid allowed-target-ports configuration");
+        }
     }
 
     public ConnectionValidationResponse validate(ConnectionValidationRequest request) {
+        long startedAt = System.nanoTime();
         if (!"mysql".equalsIgnoreCase(request.engine())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported database engine");
         }
-        String resolvedAddress = enforceHostPolicy(request.host());
-        try (Connection connection = connectionFactory.connect(request, resolvedAddress)) {
+        String host = request.host().toLowerCase(Locale.ROOT);
+        if (allowedHosts.isEmpty() || !allowedHosts.contains(host)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Target host is not allowed");
+        }
+        if (allowedNetworks.isEmpty() || !allowedPorts.contains(request.port())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Target destination is not allowed");
+        }
+        InetAddress[] addresses;
+        try {
+            long dnsRemainingMs = validationTimeoutMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
+            if (dnsRemainingMs <= 0) throw new TimeoutException("Validation deadline expired");
+            addresses = resolver.resolve(request.host(), dnsRemainingMs);
+        } catch (TimeoutException timeout) {
+            throw new ResponseStatusException(HttpStatus.GATEWAY_TIMEOUT, "Target hostname resolution timed out");
+        } catch (UnknownHostException failure) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Target host could not be resolved");
+        }
+        if (addresses == null || addresses.length == 0 || Arrays.stream(addresses).anyMatch(address ->
+                address.isAnyLocalAddress() || address.isMulticastAddress()
+                        || allowedNetworks.stream().noneMatch(network -> network.contains(address)))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Target destination is not allowed");
+        }
+
+        InetAddress pinnedAddress = addresses[0];
+        long remainingMs = validationTimeoutMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt);
+        if (remainingMs <= 0) throw new ResponseStatusException(HttpStatus.GATEWAY_TIMEOUT, "Target validation timed out");
+        PinnedAddressContext attempt = PinnedAddressContext.install(host, request.port(), pinnedAddress, remainingMs);
+        try (attempt;
+                Connection connection = connectionFactory.connect(request)) {
             connection.setReadOnly(true);
             try (Statement statement = connection.createStatement()) {
                 statement.setQueryTimeout(5);
                 statement.execute("SELECT 1");
             }
+            if (attempt.timedOut()) throw new ResponseStatusException(HttpStatus.GATEWAY_TIMEOUT, "Target validation timed out");
             return new ConnectionValidationResponse(true, "mysql", request.host(), request.database(), "Connection successful");
         } catch (SQLException exception) {
+            if (attempt.timedOut()) throw new ResponseStatusException(HttpStatus.GATEWAY_TIMEOUT, "Target validation timed out");
             throw safeDatabaseError(exception);
-        }
-    }
-
-    private String enforceHostPolicy(String host) {
-        String normalized = host.toLowerCase();
-        if (!allowedHosts.contains(normalized)) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Target host is not allowed");
-        }
-        try {
-            InetAddress[] addresses = InetAddress.getAllByName(host);
-            if (addresses.length == 0) throw new UnknownHostException();
-            // An exact allowlist entry authorizes private targets. Pin the connection to one
-            // resolved address so a DNS answer change cannot redirect the JDBC connection.
-            for (InetAddress address : addresses) {
-                if (address.isAnyLocalAddress() || address.isMulticastAddress()) {
-                    throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Target host is not allowed");
-                }
-            }
-            return addresses[0].getHostAddress();
-        } catch (UnknownHostException exception) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Target host could not be resolved");
         }
     }
 

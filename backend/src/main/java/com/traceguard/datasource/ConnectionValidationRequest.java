@@ -9,7 +9,7 @@ import jakarta.validation.constraints.Size;
 
 public record ConnectionValidationRequest(
         @NotBlank @Size(max = 16) @Pattern(regexp = "(?i)mysql") String engine,
-        @NotBlank @Size(max = 253) @Pattern(regexp = "[A-Za-z0-9.-]+") String host,
+        @NotBlank @Size(max = 253) @Pattern(regexp = "[A-Za-z0-9.:-]+") String host,
         @NotNull @Min(1) @Max(65535) Integer port,
         @NotBlank @Size(max = 64) @Pattern(regexp = "[A-Za-z0-9_$]+") String database,
         @NotBlank @Size(max = 80) String username,

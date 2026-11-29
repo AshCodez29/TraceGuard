@@ -25,3 +25,7 @@ traceguard:
     api-key: ${LLM_API_KEY}
   cors-origins: http://localhost:5173
   allowed-target-hosts: localhost,127.0.0.1,mysql
+  allowed-target-cidrs: ${TRACEGUARD_ALLOWED_TARGET_CIDRS:127.0.0.1/32,::1/128}
+  allowed-target-ports: ${TRACEGUARD_ALLOWED_TARGET_PORTS:3306}
+  target-dns-timeout-ms: ${TRACEGUARD_TARGET_DNS_TIMEOUT_MS:2000}
+  validation-timeout-ms: ${TRACEGUARD_VALIDATION_TIMEOUT_MS:12000}
