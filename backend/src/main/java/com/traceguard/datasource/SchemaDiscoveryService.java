@@ -45,7 +45,7 @@ public class SchemaDiscoveryService {
         return response;
     }
 
-    private SchemaDiscoveryResponse extract(Connection connection, String database) throws SQLException {
+    SchemaDiscoveryResponse extract(Connection connection, String database) throws SQLException {
         DatabaseMetaData metadata = connection.getMetaData();
         List<SchemaDiscoveryResponse.TableMetadata> tables = new ArrayList<>();
         List<FkRow> foreignKeyRows = new ArrayList<>();

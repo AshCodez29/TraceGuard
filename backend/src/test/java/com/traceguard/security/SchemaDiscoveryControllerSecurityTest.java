@@ -11,6 +11,8 @@ import com.traceguard.datasource.SchemaDiscoveryController;
 import com.traceguard.datasource.SchemaDiscoveryRequest;
 import com.traceguard.datasource.SchemaDiscoveryResponse;
 import com.traceguard.datasource.SchemaDiscoveryService;
+import com.traceguard.datasource.OrphanDetectionService;
+import com.traceguard.datasource.OrphanDetectionResponse;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -27,12 +29,19 @@ import org.springframework.web.server.ResponseStatusException;
 class SchemaDiscoveryControllerSecurityTest {
     @Autowired MockMvc mockMvc;
     @MockitoBean SchemaDiscoveryService discoveryService;
+    @MockitoBean OrphanDetectionService orphanDetectionService;
 
     private String token() { return "Bearer " + SecurityTestBeans.token("priya", "DEVELOPER"); }
 
     @Test
     void requiresBearerAuthentication() throws Exception {
         mockMvc.perform(post("/api/data-sources/discover").contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void requiresBearerAuthenticationForOrphanDetection() throws Exception {
+        mockMvc.perform(post("/api/data-sources/detect-orphans").contentType(MediaType.APPLICATION_JSON).content("{}"))
                 .andExpect(status().isUnauthorized());
     }
 
@@ -80,5 +89,20 @@ class SchemaDiscoveryControllerSecurityTest {
                 .andExpect(jsonPath("$.message").value("Could not connect to the target database"))
                 .andExpect(jsonPath("$.password").doesNotExist())
                 .andExpect(jsonPath("$.trace").doesNotExist());
+    }
+
+    @Test
+    void returnsOrphanFindingsWithoutConnectionCredentials() throws Exception {
+        OrphanDetectionResponse response = new OrphanDetectionResponse("mysql", "sales", 1, 0,
+                List.of(new OrphanDetectionResponse.Finding("fk_orders_customer", "orders", "customer_id",
+                        "sales", "customers", "id", 1, List.of("999"))), List.of());
+        when(orphanDetectionService.detect(any(SchemaDiscoveryRequest.class))).thenReturn(response);
+        mockMvc.perform(post("/api/data-sources/detect-orphans").header("Authorization", token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"engine\":\"mysql\",\"host\":\"localhost\",\"port\":3306,\"database\":\"sales\",\"username\":\"reader\",\"password\":\"secret-value\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.findings[0].orphanCount").value(1))
+                .andExpect(jsonPath("$.findings[0].sampleValues[0]").value("999"))
+                .andExpect(jsonPath("$.password").doesNotExist());
     }
 }
