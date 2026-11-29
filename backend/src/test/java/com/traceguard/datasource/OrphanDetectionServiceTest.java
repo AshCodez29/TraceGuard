@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+
 import java.net.InetAddress;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -36,23 +38,28 @@ class OrphanDetectionServiceTest {
             sql.execute("CREATE TABLE orders_without_parent (id INT PRIMARY KEY, customer_id INT, CONSTRAINT fk_no_parent FOREIGN KEY (customer_id) REFERENCES empty_customers(id))");
             sql.execute("CREATE TABLE composite_parent (first_id INT, second_id INT, PRIMARY KEY(first_id, second_id))");
             sql.execute("CREATE TABLE composite_child (id INT PRIMARY KEY, first_id INT, second_id INT, CONSTRAINT fk_composite FOREIGN KEY (first_id, second_id) REFERENCES composite_parent(first_id, second_id))");
+            sql.execute("CREATE TABLE triple_parent (a INT, b INT, c INT, PRIMARY KEY(a, b, c))");
+            sql.execute("CREATE TABLE triple_child (id INT PRIMARY KEY, x INT, y INT, z INT, CONSTRAINT fk_triple FOREIGN KEY (x, y, z) REFERENCES triple_parent(a, b, c))");
             sql.execute("SET REFERENTIAL_INTEGRITY FALSE");
             sql.execute("INSERT INTO orders VALUES (1, 1), (2, 999), (3, 999), (4, NULL)");
             sql.execute("INSERT INTO clean_orders VALUES (1, 2)");
             sql.execute("INSERT INTO orders_without_parent VALUES (1, 88), (2, 99)");
-            sql.execute("INSERT INTO composite_child VALUES (1, 7, 8)");
+            sql.execute("INSERT INTO composite_parent VALUES (1, 10), (2, 20)");
+            sql.execute("INSERT INTO composite_child VALUES (1, 1, 10), (2, 1, 20), (3, 2, NULL), (4, 2, 20)");
+            sql.execute("INSERT INTO triple_parent VALUES (1, 10, 100)");
+            sql.execute("INSERT INTO triple_child VALUES (1, 1, 10, 100), (2, 1, 10, 101), (3, NULL, 10, 100)");
         }
 
         ConnectionFactory fixture = connectionFactory(url);
         SchemaDiscoveryService b1 = new SchemaDiscoveryService(mock(DataSourceConnectionService.class),
                 new com.fasterxml.jackson.databind.ObjectMapper());
-        OrphanDetectionService service = new OrphanDetectionService(fixture.secure(), b1);
+        OrphanDetectionService service = service(fixture.secure(), b1);
 
         OrphanDetectionResponse result = service.detect(request(database));
 
-        assertEquals(4, result.relationshipsChecked());
-        assertEquals(1, result.relationshipsSkipped());
-        assertEquals(2, result.findings().size());
+        assertEquals(6, result.relationshipsChecked());
+        assertEquals(0, result.relationshipsSkipped());
+        assertEquals(4, result.findings().size());
         OrphanDetectionResponse.Finding ordersFinding = finding(result, "orders");
         assertEquals("customer_id", ordersFinding.childColumn());
         assertEquals("customers", ordersFinding.parentTable());
@@ -63,7 +70,16 @@ class OrphanDetectionServiceTest {
         assertEquals(2, emptyParentFinding.orphanCount());
         assertTrue(result.findings().stream().noneMatch(finding -> finding.childTable().equals("clean_orders")
                 || finding.childTable().equals("empty_orders")));
-        assertEquals("Composite foreign keys are not supported by this rule", result.skippedRelationships().get(0).reason());
+        OrphanDetectionResponse.Finding composite = finding(result, "composite_child");
+        assertEquals(1, composite.orphanCount());
+        assertEquals(List.of("first_id", "second_id"), composite.columnMappings().stream()
+                .map(OrphanDetectionResponse.ColumnMapping::childColumn).toList());
+        assertEquals(List.of(List.of("1", "20")), composite.sampleTuples());
+        OrphanDetectionResponse.Finding triple = finding(result, "triple_child");
+        assertEquals(1, triple.orphanCount());
+        assertEquals(List.of(1, 2, 3), triple.columnMappings().stream()
+                .map(OrphanDetectionResponse.ColumnMapping::ordinalPosition).toList());
+        assertEquals(List.of(List.of("1", "10", "101")), triple.sampleTuples());
         try (Connection verify = DriverManager.getConnection(url, "sa", ""); Statement sql = verify.createStatement();
                 ResultSet rows = sql.executeQuery("SELECT COUNT(*) FROM orders")) {
             assertTrue(rows.next());
@@ -79,7 +95,7 @@ class OrphanDetectionServiceTest {
         when(b1.extract(connection, database)).thenReturn(new SchemaDiscoveryResponse("mysql", database, 1, List.of(),
                 List.of(relationship(null, "orders", "customer_id", database, "customers", "id", 1),
                         relationship(null, "orders", "legacy_customer_id", database, "customers", "id", 1))));
-        OrphanDetectionService service = new OrphanDetectionService(secureConnections(connection), b1);
+        OrphanDetectionService service = service(secureConnections(connection), b1);
 
         OrphanDetectionResponse result = service.detect(request(database));
 
@@ -88,6 +104,154 @@ class OrphanDetectionServiceTest {
         assertTrue(result.findings().isEmpty());
         assertTrue(result.skippedRelationships().stream().allMatch(item ->
                 item.reason().equals("Unnamed relationship metadata is ambiguous")));
+        verify(connection, never()).createStatement();
+    }
+
+    @Test
+    void executesExactlyTwoHundredEligibleRelationshipsAndSkipsOverflow() throws Exception {
+        assertRelationshipBoundary(200, 200, 0);
+        assertRelationshipBoundary(201, 200, 1);
+    }
+
+    @Test
+    void ineligibleRelationshipsDoNotConsumeTheExecutionLimit() throws Exception {
+        String database = "sales";
+        Connection connection = mock(Connection.class);
+        Statement statement = mock(Statement.class);
+        ResultSet count = mock(ResultSet.class);
+        when(connection.createStatement()).thenReturn(statement);
+        when(statement.executeQuery(anyString())).thenReturn(count);
+        when(count.next()).thenReturn(true);
+        when(count.getLong(1)).thenReturn(0L);
+        List<SchemaDiscoveryResponse.RelationshipMetadata> relationships = new java.util.ArrayList<>();
+        relationships.add(relationship("fk_bad", "aaa_invalid", "bad_id", database, "parent", "id", 2));
+        for (int i = 0; i < 200; i++) {
+            relationships.add(relationship("fk_" + i, "child_" + i, "parent_id", database, "parent", "id", 1));
+        }
+        SchemaDiscoveryService b1 = mock(SchemaDiscoveryService.class);
+        when(b1.extract(connection, database)).thenReturn(new SchemaDiscoveryResponse("mysql", database, 1,
+                List.of(), relationships));
+        OrphanDetectionService service = service(secureConnections(connection), b1);
+
+        OrphanDetectionResponse result = service.detect(request(database));
+
+        assertEquals(200, result.relationshipsChecked());
+        assertEquals(1, result.relationshipsSkipped());
+        verify(statement, times(200)).executeQuery(startsWith("SELECT COUNT(*)"));
+    }
+
+    @Test
+    void capsSkippedRelationshipDetailsAtOneHundred() throws Exception {
+        String database = "sales";
+        Connection connection = mock(Connection.class);
+        SchemaDiscoveryService b1 = mock(SchemaDiscoveryService.class);
+        List<SchemaDiscoveryResponse.RelationshipMetadata> relationships = new java.util.ArrayList<>();
+        for (int i = 0; i < 101; i++) {
+            relationships.add(relationship("fk_" + i, "child_" + i, "parent_id", database, "parent", "id", 2));
+        }
+        when(b1.extract(connection, database)).thenReturn(new SchemaDiscoveryResponse("mysql", database, 1,
+                List.of(), relationships));
+        OrphanDetectionService service = service(secureConnections(connection), b1);
+
+        OrphanDetectionResponse result = service.detect(request(database));
+
+        assertEquals(101, result.relationshipsSkipped());
+        assertEquals(100, result.skippedRelationships().size());
+        verify(connection, never()).createStatement();
+    }
+
+    @Test
+    void configuresAndCommitsARepeatableReadTransaction() throws Exception {
+        String database = "sales";
+        Connection connection = mock(Connection.class);
+        SchemaDiscoveryService b1 = mock(SchemaDiscoveryService.class);
+        when(b1.extract(connection, database)).thenReturn(new SchemaDiscoveryResponse("mysql", database, 0,
+                List.of(), List.of()));
+        OrphanDetectionService service = service(secureConnections(connection), b1);
+
+        service.detect(request(database));
+
+        verify(connection).setAutoCommit(false);
+        verify(connection).commit();
+        verify(connection, never()).rollback();
+    }
+
+    @Test
+    void boundsAndOrdersEvidenceTuplesEvenIfDriverReturnsMoreThanFiveRows() throws Exception {
+        String database = "sales";
+        Connection connection = mock(Connection.class);
+        Statement statement = mock(Statement.class);
+        ResultSet count = mock(ResultSet.class);
+        ResultSet evidence = mock(ResultSet.class);
+        when(connection.createStatement()).thenReturn(statement);
+        when(statement.executeQuery(startsWith("SELECT COUNT(*)"))).thenReturn(count);
+        when(statement.executeQuery(startsWith("SELECT DISTINCT"))).thenReturn(evidence);
+        when(count.next()).thenReturn(true);
+        when(count.getLong(1)).thenReturn(9L);
+        when(evidence.next()).thenReturn(true, true, true, true, true, true, false);
+        when(evidence.getString(1)).thenReturn("a".repeat(300), "b", "c", "d", "e", "f");
+        SchemaDiscoveryService b1 = mock(SchemaDiscoveryService.class);
+        when(b1.extract(connection, database)).thenReturn(new SchemaDiscoveryResponse("mysql", database, 1, List.of(),
+                List.of(relationship("fk_evidence", "orders", "customer_id", database, "customers", "id", 1))));
+        OrphanDetectionService service = service(secureConnections(connection), b1);
+
+        OrphanDetectionResponse result = service.detect(request(database));
+
+        assertEquals(9, result.findings().get(0).orphanCount());
+        assertEquals(List.of("a".repeat(256), "b", "c", "d", "e"), result.findings().get(0).sampleValues());
+        assertTrue(result.findings().get(0).sampleValues().stream().allMatch(value -> value.length() <= 256));
+        verify(statement).executeQuery(contains("ORDER BY c.`customer_id` LIMIT 5"));
+        verify(statement, times(2)).setQueryTimeout(5);
+    }
+
+    @Test
+    void supportsOrderedUnnamedCompositeRelationshipAndKeepsDistinctParentsSeparate() throws Exception {
+        String database = "sales";
+        Connection connection = mock(Connection.class);
+        Statement statement = mock(Statement.class);
+        ResultSet count = mock(ResultSet.class);
+        when(connection.createStatement()).thenReturn(statement);
+        when(statement.executeQuery(anyString())).thenReturn(count);
+        when(count.next()).thenReturn(true);
+        when(count.getLong(1)).thenReturn(0L);
+        SchemaDiscoveryService b1 = mock(SchemaDiscoveryService.class);
+        var unnamedComposite = new SchemaDiscoveryResponse.RelationshipMetadata(null, "orders", database, "parents_a",
+                List.of(new SchemaDiscoveryResponse.RelationshipColumnMetadata(2, "second_id", "right_id"),
+                        new SchemaDiscoveryResponse.RelationshipColumnMetadata(1, "first_id", "left_id")), 3, 0, 7);
+        var otherParent = relationship(null, "orders", "legacy_id", database, "parents_b", "id", 1);
+        when(b1.extract(connection, database)).thenReturn(new SchemaDiscoveryResponse("mysql", database, 1,
+                List.of(), List.of(unnamedComposite, otherParent)));
+        OrphanDetectionService service = service(secureConnections(connection), b1);
+
+        OrphanDetectionResponse result = service.detect(request(database));
+
+        assertEquals(2, result.relationshipsChecked());
+        assertEquals(0, result.relationshipsSkipped());
+        verify(statement).executeQuery(contains("p.`left_id` = c.`first_id` AND p.`right_id` = c.`second_id`"));
+    }
+
+    @Test
+    void skipsDuplicateGappedAndIncompleteCompositeSequenceMetadata() throws Exception {
+        String database = "sales";
+        Connection connection = mock(Connection.class);
+        SchemaDiscoveryService b1 = mock(SchemaDiscoveryService.class);
+        var duplicate = composite("fk_duplicate", database, 1, 1);
+        var gap = composite("fk_gap", database, 1, 3);
+        var incomplete = new SchemaDiscoveryResponse.RelationshipMetadata("fk_incomplete", "orders", database,
+                "parents", List.of(new SchemaDiscoveryResponse.RelationshipColumnMetadata(1, "a", "x"),
+                        new SchemaDiscoveryResponse.RelationshipColumnMetadata(2, null, "y")), 3, 0, 7);
+        var missingRow = new SchemaDiscoveryResponse.RelationshipMetadata("fk_missing", "orders", database,
+                "parents", java.util.Arrays.asList(new SchemaDiscoveryResponse.RelationshipColumnMetadata(1, "a", "x"), null),
+                3, 0, 7);
+        when(b1.extract(connection, database)).thenReturn(new SchemaDiscoveryResponse("mysql", database, 1,
+                List.of(), List.of(duplicate, gap, incomplete, missingRow)));
+        OrphanDetectionService service = service(secureConnections(connection), b1);
+
+        OrphanDetectionResponse result = service.detect(request(database));
+
+        assertEquals(0, result.relationshipsChecked());
+        assertEquals(4, result.relationshipsSkipped());
+        assertTrue(result.skippedRelationships().stream().allMatch(item -> item.reason() != null));
         verify(connection, never()).createStatement();
     }
 
@@ -104,7 +268,7 @@ class OrphanDetectionServiceTest {
         SchemaDiscoveryService b1 = mock(SchemaDiscoveryService.class);
         when(b1.extract(connection, database)).thenReturn(new SchemaDiscoveryResponse("mysql", database, 1, List.of(),
                 List.of(relationship("fk_safe", "orders`x", "customer`id", database, "customers`y", "id`x", 1))));
-        OrphanDetectionService service = new OrphanDetectionService(secureConnections(connection), b1);
+        OrphanDetectionService service = service(secureConnections(connection), b1);
 
         OrphanDetectionResponse result = service.detect(request(database));
 
@@ -125,7 +289,7 @@ class OrphanDetectionServiceTest {
         SchemaDiscoveryService b1 = mock(SchemaDiscoveryService.class);
         when(b1.extract(connection, database)).thenReturn(new SchemaDiscoveryResponse("mysql", database, 1, List.of(),
                 List.of(relationship("fk_timeout", "orders", "customer_id", database, "customers", "id", 1))));
-        OrphanDetectionService service = new OrphanDetectionService(secureConnections(connection), b1);
+        OrphanDetectionService service = service(secureConnections(connection), b1);
 
         ResponseStatusException failure = assertThrows(ResponseStatusException.class,
                 () -> service.detect(request(database)));
@@ -142,6 +306,12 @@ class OrphanDetectionServiceTest {
         Connection connection = mock(Connection.class);
         Statement statement = mock(Statement.class);
         when(connection.createStatement()).thenReturn(statement);
+        var transactionMetadata = mock(java.sql.DatabaseMetaData.class);
+        when(connection.getMetaData()).thenReturn(transactionMetadata);
+        when(transactionMetadata.supportsTransactions()).thenReturn(true);
+        when(transactionMetadata.supportsTransactionIsolationLevel(Connection.TRANSACTION_REPEATABLE_READ)).thenReturn(true);
+        when(connection.getAutoCommit()).thenReturn(true);
+        when(connection.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_REPEATABLE_READ);
         when(statement.executeQuery(anyString())).thenThrow(
                 new SQLException("password=secret jdbc:mysql://internal/db", "42000", 1064));
         MysqlConnectionFactory factory = mock(MysqlConnectionFactory.class);
@@ -152,7 +322,7 @@ class OrphanDetectionServiceTest {
         SchemaDiscoveryService b1 = mock(SchemaDiscoveryService.class);
         when(b1.extract(connection, database)).thenReturn(new SchemaDiscoveryResponse("mysql", database, 1, List.of(),
                 List.of(relationship("fk_failure", "orders", "customer_id", database, "customers", "id", 1))));
-        OrphanDetectionService service = new OrphanDetectionService(secure, b1);
+        OrphanDetectionService service = service(secure, b1);
 
         ResponseStatusException failure = assertThrows(ResponseStatusException.class,
                 () -> service.detect(request(database)));
@@ -173,7 +343,17 @@ class OrphanDetectionServiceTest {
                     DataSourceConnectionService.ReadOnlyConnectionWork<OrphanDetectionResponse> work = invocation.getArgument(1);
                     try (Connection opened = connection) { return work.apply(opened); }
                 });
+        var metadata = mock(java.sql.DatabaseMetaData.class);
+        when(connection.getMetaData()).thenReturn(metadata);
+        when(metadata.supportsTransactions()).thenReturn(true);
+        when(metadata.supportsTransactionIsolationLevel(Connection.TRANSACTION_REPEATABLE_READ)).thenReturn(true);
+        when(connection.getAutoCommit()).thenReturn(true);
+        when(connection.getTransactionIsolation()).thenReturn(Connection.TRANSACTION_REPEATABLE_READ);
         return secure;
+    }
+
+    private static OrphanDetectionService service(DataSourceConnectionService connections, SchemaDiscoveryService discovery) {
+        return new OrphanDetectionService(connections, discovery, new ObjectMapper());
     }
 
     private static ConnectionFactory connectionFactory(String url) {
@@ -201,6 +381,37 @@ class OrphanDetectionServiceTest {
         return new SchemaDiscoveryResponse.RelationshipMetadata(name, child, parentDatabase, parent,
                 List.of(new SchemaDiscoveryResponse.RelationshipColumnMetadata(sequence, childColumn, parentColumn)),
                 3, 0, 7);
+    }
+
+    private static SchemaDiscoveryResponse.RelationshipMetadata composite(String name, String database,
+            int firstSequence, int secondSequence) {
+        return new SchemaDiscoveryResponse.RelationshipMetadata(name, "orders", database, "parents",
+                List.of(new SchemaDiscoveryResponse.RelationshipColumnMetadata(firstSequence, "a", "x"),
+                        new SchemaDiscoveryResponse.RelationshipColumnMetadata(secondSequence, "b", "y")), 3, 0, 7);
+    }
+
+    private static void assertRelationshipBoundary(int metadataRelationships, int expectedChecked, int expectedSkipped)
+            throws Exception {
+        String database = "sales";
+        Connection connection = mock(Connection.class);
+        Statement statement = mock(Statement.class);
+        ResultSet count = mock(ResultSet.class);
+        when(connection.createStatement()).thenReturn(statement);
+        when(statement.executeQuery(anyString())).thenReturn(count);
+        when(count.next()).thenReturn(true);
+        when(count.getLong(1)).thenReturn(0L);
+        List<SchemaDiscoveryResponse.RelationshipMetadata> relationships = new java.util.ArrayList<>();
+        for (int i = 0; i < metadataRelationships; i++) {
+            relationships.add(relationship("fk_" + i, "child_" + i, "parent_id", database, "parent", "id", 1));
+        }
+        SchemaDiscoveryService b1 = mock(SchemaDiscoveryService.class);
+        when(b1.extract(connection, database)).thenReturn(new SchemaDiscoveryResponse("mysql", database, 1,
+                List.of(), relationships));
+        OrphanDetectionService service = service(secureConnections(connection), b1);
+        OrphanDetectionResponse result = service.detect(request(database));
+        assertEquals(expectedChecked, result.relationshipsChecked());
+        assertEquals(expectedSkipped, result.relationshipsSkipped());
+        verify(statement, times(expectedChecked)).executeQuery(startsWith("SELECT COUNT(*)"));
     }
 
     private static OrphanDetectionResponse.Finding finding(OrphanDetectionResponse response, String table) {
