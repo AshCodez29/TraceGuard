@@ -2,8 +2,13 @@ package com.traceguard.projects;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.traceguard.datasource.OrphanDetectionResponse;
+import com.traceguard.datasource.OrphanDetectionService;
+import com.traceguard.datasource.SchemaDiscoveryRequest;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
@@ -30,13 +35,14 @@ public class ProjectService {
     private static final SecureRandom RANDOM = new SecureRandom();
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
+    private final OrphanDetectionService orphanDetectionService;
     private final String encryptionKey;
     private final Set<String> allowedHosts;
 
-    public ProjectService(JdbcTemplate jdbc, ObjectMapper json,
+    public ProjectService(JdbcTemplate jdbc, ObjectMapper json, OrphanDetectionService orphanDetectionService,
                           @Value("${traceguard.datasource-encryption-key}") String encryptionKey,
                           @Value("${traceguard.allowed-target-hosts:localhost,127.0.0.1}") String hosts) {
-        this.jdbc = jdbc; this.json = json; this.encryptionKey = encryptionKey;
+        this.jdbc = jdbc; this.json = json; this.orphanDetectionService = orphanDetectionService; this.encryptionKey = encryptionKey;
         this.allowedHosts = new HashSet<>();
         Arrays.stream(hosts.split(",")).map(String::trim).filter(s -> !s.isBlank()).map(s -> s.toLowerCase(Locale.ROOT)).forEach(allowedHosts::add);
     }
@@ -130,34 +136,70 @@ public class ProjectService {
 
     public Map<String,Object> scan(long projectId,String username) {
         authorize(projectId,username,true); Source source=source(projectId); User user=user(username);
-        long pack=jdbc.queryForObject("SELECT rule_pack_id FROM rule_packs WHERE name='northwind-ecommerce' AND active=1",Long.class);
+        Long pack;
+        try {
+            pack=jdbc.queryForObject("SELECT rule_pack_id FROM rule_packs WHERE name='northwind-ecommerce' AND active=1",Long.class);
+        } catch (EmptyResultDataAccessException missingPack) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,"No active scan rule pack is configured");
+        }
         KeyHolder key=new GeneratedKeyHolder();
-        jdbc.update(c->{var ps=c.prepareStatement("INSERT INTO scans(source_id,rule_pack_id,started_by,status,project_id) VALUES(?,?,?,'RUNNING',?)",Statement.RETURN_GENERATED_KEYS);ps.setLong(1,source.id);ps.setLong(2,pack);ps.setLong(3,user.id);ps.setLong(4,projectId);return ps;},key);
+        jdbc.update(c->{var ps=c.prepareStatement("INSERT INTO scans(source_id,rule_pack_id,started_by,status,project_id,started_at,finished_at) VALUES(?,?,?,'QUEUED',?,NULL,NULL)",Statement.RETURN_GENERATED_KEYS);ps.setLong(1,source.id);ps.setLong(2,pack);ps.setLong(3,user.id);ps.setLong(4,projectId);return ps;},key);
         long scanId=number(key.getKey());
-        try(Connection target=target(source)) {
-            target.setReadOnly(true); DatabaseMetaData md=target.getMetaData(); Set<String> tableNames=new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-            try(ResultSet rs=md.getTables(source.schema,null,"%",new String[]{"TABLE"})){while(rs.next()) tableNames.add(rs.getString("TABLE_NAME"));}
-            Map<String,TableInfo> infos=new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-            for(String t:tableNames) infos.put(t,tableInfo(target,source.schema,t));
-            Map<String,Long> counts=new TreeMap<>(String.CASE_INSENSITIVE_ORDER); Map<String,Long> scanTableIds=new HashMap<>();
-            for(TableInfo info:infos.values()) {
-                long count=count(target,"SELECT COUNT(*) FROM "+q(info.name)); counts.put(info.name,count);
-                KeyHolder tk=new GeneratedKeyHolder(); jdbc.update(c->{var ps=c.prepareStatement("INSERT INTO scan_tables(scan_id,table_name,row_count) VALUES(?,?,?)",Statement.RETURN_GENERATED_KEYS);ps.setLong(1,scanId);ps.setString(2,info.name);ps.setLong(3,count);return ps;},tk); long stid=number(tk.getKey());scanTableIds.put(info.name,stid);
-                for(Col col:info.cols.values()) { long nulls=col.nullable?count(target,"SELECT COUNT(*) FROM "+q(info.name)+" WHERE "+q(col.name)+" IS NULL"):0;
-                    long distinct=count(target,"SELECT COUNT(DISTINCT "+q(col.name)+") FROM "+q(info.name));
-                    jdbc.update("INSERT INTO scan_columns(scan_table_id,column_name,data_type,is_nullable,is_primary_key,null_count,distinct_count) VALUES(?,?,?,?,?,?,?)",stid,col.name,col.type,col.nullable,col.pk,nulls,distinct);
-                }
+        boolean completed = false;
+        try {
+            if (jdbc.update("UPDATE scans SET status='RUNNING',started_at=CURRENT_TIMESTAMP,finished_at=NULL "
+                    + "WHERE scan_id=? AND status='QUEUED'", scanId) != 1) {
+                throw new IllegalStateException("Scan could not transition from QUEUED to RUNNING");
             }
-            int issues=0;
-            issues+=runRequiredRules(target,source.schema,scanId,pack,infos,counts);
-            issues+=runNaturalKeyRules(target,scanId,pack,infos,counts);
-            issues+=runRelationshipRules(target,source.schema,scanId,pack,infos,counts);
-            jdbc.update("UPDATE scans SET status='COMPLETED',finished_at=CURRENT_TIMESTAMP,issues_found=? WHERE scan_id=?",issues,scanId);
-            return scanDetail(scanId);
-        } catch(Exception e) {
-            String message=e instanceof ResponseStatusException rse && rse.getReason()!=null?rse.getReason():"Integrity scan failed while inspecting the target database";
-            jdbc.update("UPDATE scans SET status='FAILED',finished_at=CURRENT_TIMESTAMP,error_message=? WHERE scan_id=?",truncate(message,500),scanId);
-            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY,"Scan failed; failure status was recorded for scan "+scanId);
+            OrphanDetectionResponse detection = orphanDetectionService.detect(targetRequest(source));
+            if (jdbc.update("UPDATE scans SET status='COMPLETED',finished_at=CURRENT_TIMESTAMP,issues_found=? "
+                    + "WHERE scan_id=? AND status='RUNNING'", detection.findings().size(), scanId) != 1) {
+                throw new IllegalStateException("Scan could not transition from RUNNING to COMPLETED");
+            }
+            completed = true;
+            Map<String,Object> response = scanDetail(scanId);
+            response.put("orphanDetection", detection);
+            return response;
+        } catch(Exception failure) {
+            if (completed) {
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                        "Scan completed, but its execution result could not be retrieved");
+            }
+            throw recordScanFailure(scanId);
+        }
+    }
+
+    private SchemaDiscoveryRequest targetRequest(Source source) {
+        Matcher matcher = MYSQL_URL.matcher(source.url);
+        if (!matcher.matches() || !source.schema.equals(matcher.group(3))) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Stored datasource configuration is invalid");
+        }
+        int port;
+        try {
+            port = matcher.group(2) == null ? 3306 : Integer.parseInt(matcher.group(2));
+        } catch (NumberFormatException invalidPort) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Stored datasource configuration is invalid");
+        }
+        if (port < 1 || port > 65535 || !source.schema.matches("[A-Za-z0-9_$]{1,64}")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Stored datasource configuration is invalid");
+        }
+        return new SchemaDiscoveryRequest("mysql", matcher.group(1), port, source.schema, source.username, source.password);
+    }
+
+    private ResponseStatusException recordScanFailure(long scanId) {
+        try {
+            int changed = jdbc.update("UPDATE scans SET status='FAILED',finished_at=CURRENT_TIMESTAMP,"
+                    + "error_message='Scan failed while analyzing the target datasource' "
+                    + "WHERE scan_id=? AND status IN ('QUEUED','RUNNING')", scanId);
+            if (changed == 1) {
+                return new ResponseStatusException(HttpStatus.BAD_GATEWAY,
+                        "Scan failed; failure status was recorded for scan " + scanId);
+            }
+            return new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Scan lifecycle state changed; failure status was not applied");
+        } catch (DataAccessException statusFailure) {
+            return new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "Scan failed and its failure status could not be recorded");
         }
     }
 
