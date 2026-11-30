@@ -28,8 +28,11 @@ traceguard:
       api-key: ${GEMINI_API_KEY:}
       model: ${GEMINI_MODEL:gemini-3.8-flash}
       timeout-millis: ${GEMINI_TIMEOUT_MILLIS:20000}
+      overall-deadline-millis: ${GEMINI_OVERALL_DEADLINE_MILLIS:120000}
       batch-size: ${GEMINI_BATCH_SIZE:5}
       max-findings-per-scan: ${GEMINI_MAX_FINDINGS_PER_SCAN:100}
+      max-concurrent-generations: ${GEMINI_MAX_CONCURRENT_GENERATIONS:2}
+      max-active-run-age-millis: ${GEMINI_MAX_ACTIVE_RUN_AGE_MILLIS:600000}
   cors-origins: http://localhost:5173
   allowed-target-hosts: localhost,127.0.0.1,mysql
   allowed-target-cidrs: ${TRACEGUARD_ALLOWED_TARGET_CIDRS:127.0.0.1/32,::1/128}

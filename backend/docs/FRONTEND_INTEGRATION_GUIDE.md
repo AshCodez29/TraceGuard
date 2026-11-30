@@ -451,7 +451,7 @@ Endpoint and contract verification covered `AuthController`, auth DTOs and `Auth
 
 ## 13. AI recommendation API
 
-Both endpoints require a JWT and project read access to the scan. Generation runs synchronously. A POST is the explicit user action that authorizes the configured minimized finding metadata to be sent to Google Gemini. GET reads only persisted recommendation history and never calls Gemini.
+Both endpoints require a JWT and project read access to the scan. Generation runs synchronously with a configured overall deadline. A POST is the explicit user action that authorizes the filtered, minimized finding metadata described below to be sent to Google Gemini. GET reads only persisted recommendation history (after attempting stale-run recovery for this authorized scan) and never calls Gemini.
 
 | Method and path | Request | Success | Behavior |
 |---|---|---|---|
@@ -477,7 +477,9 @@ Example `RecommendationRun`:
 }
 ```
 
-Run status values: `IN_PROGRESS`, `COMPLETED`, `PARTIAL`, `FAILED`, `NO_FINDINGS`. For no findings, the run is persisted as `NO_FINDINGS`, with zero completed findings and no recommendations; Gemini is not called. A provider or invalid-output failure returns a sanitized `502` error and a failed run ID when available. If earlier batches were persisted, the endpoint returns `200` with `PARTIAL`, the completed recommendations, and a safe error code. Rate limiting does not trigger automatic retries. Too many findings returns `413`; concurrent generation returns `409` and `generation_in_progress`. Other errors use the same `error`, `message`, `runId`, and `status` fields where applicable.
+Run status values: `IN_PROGRESS`, `COMPLETED`, `PARTIAL`, `FAILED`, `NO_FINDINGS`. For no findings, the run is persisted as `NO_FINDINGS`, with zero completed findings and no recommendations; Gemini is not called. An ordinary provider or invalid-output failure returns a sanitized `502` error and a failed run ID when available; a run that reaches its overall deadline with no successful batch returns `504 generation_deadline_exceeded`. If any earlier batches were persisted, the endpoint returns `200` with `PARTIAL`, the completed recommendations, and a safe error code. Global generation capacity returns `429 generation_capacity_reached` before a run is created. Provider rate limits do not trigger automatic retries. Too many findings returns `413`; another active generation for the same scan returns `409 generation_in_progress`. Other errors use the same `error`, `message`, `runId`, and `status` fields where applicable.
+
+A progress heartbeat is updated before provider calls and after batch persistence. On an authorized GET or POST, an `IN_PROGRESS` run older than `GEMINI_MAX_ACTIVE_RUN_AGE_MILLIS` is transitioned to `PARTIAL` when it has saved recommendations or `FAILED` otherwise, with `errorCode: "STALE_RUN_RECOVERED"`. Existing partial recommendations remain available in history. This recovery is request-triggered; it is not a background job. The frontend should present `PARTIAL` and `FAILED` as terminal states, display any persisted recommendations for a partial run, and allow an explicit regeneration action if the user wants a new run.
 
 ```ts
 export type RecommendationStatus = "IN_PROGRESS" | "COMPLETED" | "PARTIAL" | "FAILED" | "NO_FINDINGS" | "NOT_GENERATED";
@@ -496,5 +498,7 @@ export interface RecommendationRun {
 export interface ScanRecommendations { scanId: number; status: RecommendationStatus; latestRun: RecommendationRun | null; history: Array<Omit<RecommendationRun, "recommendations">> }
 export interface RecommendationError { error: string; message: string; runId: number | null; status: RecommendationStatus | null }
 ```
+
+The backend sends only finding type, deterministic severity, relevant table/column names, aggregate counts, allowlisted relationship/constraint structure, server-authored bounded descriptions, and batch-local ordinals. A centralized pattern-based privacy filter bounds and screens target-derived strings; it uses stable placeholders for likely email/phone/secret/token values and omits unsafe optional relationship metadata. This is best-effort filtering, not a guarantee that all sensitive strings are detected. Use anonymized/synthetic schemas where practical. Gemini authentication is the explicitly authorized exception: the backend sends `GEMINI_API_KEY` only in Google's HTTPS `x-goog-api-key` header to its fixed official endpoint; the key is not sent in the body, URL, logs, responses or frontend. No evidence samples, row values, credentials, SQL results or logs are part of the recommendation payload.
 
 Treat AI text and SQL as untrusted advisory content. The API does not execute illustrative SQL, change issue severity, or remediate findings. See `backend/AI_RECOMMENDATION_SYSTEM.md` for the exact data transfer allowlist and security behavior.

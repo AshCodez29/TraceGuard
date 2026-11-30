@@ -14,9 +14,18 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
@@ -41,20 +50,34 @@ public class RecommendationService {
     private final GeminiProperties properties;
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactions;
+    private final Semaphore generationSlots;
+    private final Executor providerExecutor;
     private final RecommendationContentValidator validator = new RecommendationContentValidator();
 
+    @Autowired
     public RecommendationService(JdbcTemplate jdbc, ProjectService projects, RecommendationProvider provider,
-            GeminiProperties properties, ObjectMapper objectMapper, PlatformTransactionManager transactionManager) {
+            GeminiProperties properties, ObjectMapper objectMapper, PlatformTransactionManager transactionManager,
+            @Qualifier("geminiGenerationSlots") Semaphore generationSlots,
+            @Qualifier("geminiProviderExecutor") Executor providerExecutor) {
         this.jdbc = jdbc;
         this.projects = projects;
         this.provider = provider;
         this.properties = properties;
         this.objectMapper = objectMapper;
         this.transactions = new TransactionTemplate(transactionManager);
+        this.generationSlots = generationSlots;
+        this.providerExecutor = providerExecutor;
+    }
+
+    public RecommendationService(JdbcTemplate jdbc, ProjectService projects, RecommendationProvider provider,
+            GeminiProperties properties, ObjectMapper objectMapper, PlatformTransactionManager transactionManager) {
+        this(jdbc, projects, provider, properties, objectMapper, transactionManager,
+                new Semaphore(properties.getMaxConcurrentGenerations(), true), Runnable::run);
     }
 
     public ScanRecommendationsResponse get(long scanId, String username, Long requestedRunId) {
         projects.authorizedScanDetail(scanId, username);
+        recoverStaleRuns(scanId);
         List<Map<String, Object>> runs = requestedRunId == null
                 ? jdbc.queryForList("SELECT run_id,scan_id,status,model_name,started_at,completed_at,total_findings,completed_findings,failure_code "
                         + "FROM ai_recommendation_runs WHERE scan_id=? ORDER BY run_id DESC LIMIT ?", scanId, HISTORY_LIMIT)
@@ -77,6 +100,7 @@ public class RecommendationService {
                     "Recommendations can be generated only for a completed scan");
         }
 
+        recoverStaleRuns(scanId);
         List<StoredFinding> stored = loadFindings(scanId);
         if (stored.size() > properties.getMaxFindingsPerScan()) {
             throw new RecommendationException(HttpStatus.PAYLOAD_TOO_LARGE, "too_many_findings",
@@ -90,37 +114,94 @@ public class RecommendationService {
         Map<String, Object> latest = latestRun(scanId);
         if (!regenerate && latest != null) return runDetails(latest);
 
-        long userId = jdbc.queryForObject("SELECT user_id FROM users WHERE username=? AND enabled=1", Long.class, username);
-        long runId = createRun(scanId, userId, stored.size());
         if (stored.isEmpty()) {
+            long userId = jdbc.queryForObject("SELECT user_id FROM users WHERE username=? AND enabled=1", Long.class, username);
+            long runId = createRun(scanId, userId, 0);
             finishRun(runId, "NO_FINDINGS", 0, null);
             return runDetails(runRow(runId));
         }
 
-        List<NormalizedFinding> normalized = stored.stream().map(StoredFinding::normalized).toList();
-        int completed = 0;
-        for (int start = 0; start < stored.size(); start += properties.getBatchSize()) {
-            int end = Math.min(start + properties.getBatchSize(), stored.size());
-            List<RecommendationContent> content;
-            try {
-                content = validator.validate(provider.generate(normalized.subList(start, end)), end - start);
-            } catch (GeminiProviderException providerFailure) {
-                return failRun(runId, completed, stored.size(), providerFailure.code());
-            } catch (RuntimeException validationOrProviderFailure) {
-                return failRun(runId, completed, stored.size(), "GENERATION_FAILED");
-            }
-
-            Instant generatedAt = Instant.now();
-            try {
-                persistBatch(runId, scanId, stored.subList(start, end), content, generatedAt);
-                completed += end - start;
-            } catch (RuntimeException persistenceFailure) {
-                log.warn("Recommendation persistence failed (runId={}, completedFindings={})", runId, completed);
-                return failRun(runId, completed, stored.size(), "PERSISTENCE_FAILED");
-            }
+        if (!generationSlots.tryAcquire()) {
+            throw new RecommendationException(HttpStatus.TOO_MANY_REQUESTS, "generation_capacity_reached",
+                    "Recommendation service is at capacity; retry later");
         }
-        finishRun(runId, "COMPLETED", completed, null);
-        return runDetails(runRow(runId));
+        try {
+            long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(properties.getOverallDeadlineMillis());
+            long userId = jdbc.queryForObject("SELECT user_id FROM users WHERE username=? AND enabled=1", Long.class, username);
+            long runId = createRun(scanId, userId, stored.size());
+            List<NormalizedFinding> normalized = stored.stream().map(StoredFinding::normalized).toList();
+            int completed = 0;
+            for (int start = 0; start < stored.size(); start += properties.getBatchSize()) {
+                if (remainingNanos(deadlineNanos) <= 0) return failRun(runId, completed, stored.size(), "DEADLINE_EXCEEDED");
+                int end = Math.min(start + properties.getBatchSize(), stored.size());
+                List<RecommendationContent> content;
+                try {
+                    touchRun(runId);
+                    List<RecommendationContent> generated = generateBatchWithinDeadline(normalized.subList(start, end), deadlineNanos);
+                    if (remainingNanos(deadlineNanos) <= 0) return failRun(runId, completed, stored.size(), "DEADLINE_EXCEEDED");
+                    content = validator.validate(generated, end - start);
+                } catch (GeminiProviderException providerFailure) {
+                    return failRun(runId, completed, stored.size(), providerFailure.code());
+                } catch (RuntimeException validationOrProviderFailure) {
+                    return failRun(runId, completed, stored.size(), "GENERATION_FAILED");
+                }
+
+                try {
+                    persistBatch(runId, scanId, stored.subList(start, end), content, Instant.now());
+                    completed += end - start;
+                } catch (RuntimeException persistenceFailure) {
+                    log.warn("Recommendation persistence failed (runId={}, completedFindings={})", runId, completed);
+                    return failRun(runId, completed, stored.size(), "PERSISTENCE_FAILED");
+                }
+            }
+            if (remainingNanos(deadlineNanos) <= 0) return failRun(runId, completed, stored.size(), "DEADLINE_EXCEEDED");
+            finishRun(runId, "COMPLETED", completed, null);
+            return runDetails(runRow(runId));
+        } finally {
+            generationSlots.release();
+        }
+    }
+
+    private List<RecommendationContent> generateBatchWithinDeadline(List<NormalizedFinding> findings, long deadlineNanos) {
+        long remaining = remainingNanos(deadlineNanos);
+        if (remaining <= 0) throw new GeminiProviderException("DEADLINE_EXCEEDED");
+        FutureTask<List<RecommendationContent>> task = new FutureTask<>(() -> provider.generate(findings));
+        try {
+            providerExecutor.execute(task);
+        } catch (RejectedExecutionException fullExecutor) {
+            throw new GeminiProviderException("GENERATION_CAPACITY_REACHED", fullExecutor);
+        }
+        try {
+            return task.get(remaining, TimeUnit.NANOSECONDS);
+        } catch (TimeoutException deadline) {
+            task.cancel(true);
+            throw new GeminiProviderException("DEADLINE_EXCEEDED", deadline);
+        } catch (InterruptedException interrupted) {
+            task.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new GeminiProviderException("GENERATION_INTERRUPTED", interrupted);
+        } catch (ExecutionException failure) {
+            Throwable cause = failure.getCause();
+            if (cause instanceof RuntimeException runtime) throw runtime;
+            throw new GeminiProviderException("PROVIDER_UNAVAILABLE", cause);
+        }
+    }
+
+    private static long remainingNanos(long deadlineNanos) { return deadlineNanos - System.nanoTime(); }
+
+    private int recoverStaleRuns(long scanId) {
+        Timestamp cutoff = Timestamp.from(Instant.now().minusMillis(properties.getMaxActiveRunAgeMillis()));
+        return jdbc.update("UPDATE ai_recommendation_runs SET status=CASE WHEN completed_findings>0 THEN 'PARTIAL' ELSE 'FAILED' END,"
+                        + "failure_code='STALE_RUN_RECOVERED',completed_at=CURRENT_TIMESTAMP,last_progress_at=CURRENT_TIMESTAMP "
+                        + "WHERE scan_id=? AND status='IN_PROGRESS' AND last_progress_at<?",
+                scanId, cutoff);
+    }
+
+    private void touchRun(long runId) {
+        int updated = jdbc.update("UPDATE ai_recommendation_runs SET last_progress_at=CURRENT_TIMESTAMP "
+                        + "WHERE run_id=? AND status='IN_PROGRESS'", runId);
+        if (updated != 1) throw new RecommendationException(HttpStatus.CONFLICT, "generation_state_changed",
+                "Recommendation generation is no longer active", runId, "FAILED");
     }
 
     private List<StoredFinding> loadFindings(long scanId) {
@@ -180,7 +261,7 @@ public class RecommendationService {
                         json(recommendation.risks()), json(recommendation.verificationSteps()), recommendation.confidence(),
                         Timestamp.from(generatedAt));
             }
-            jdbc.update("UPDATE ai_recommendation_runs SET completed_findings=? WHERE run_id=? AND status='IN_PROGRESS'",
+            jdbc.update("UPDATE ai_recommendation_runs SET completed_findings=?,last_progress_at=CURRENT_TIMESTAMP WHERE run_id=? AND status='IN_PROGRESS'",
                     Math.toIntExact(jdbc.queryForObject("SELECT COUNT(*) FROM ai_recommendations WHERE run_id=?", Integer.class, runId)), runId);
         });
     }
@@ -189,12 +270,20 @@ public class RecommendationService {
         String status = completed > 0 ? "PARTIAL" : "FAILED";
         finishRun(runId, status, completed, code);
         if (completed > 0) return runDetails(runRow(runId));
+        if ("DEADLINE_EXCEEDED".equals(code)) {
+            throw new RecommendationException(HttpStatus.GATEWAY_TIMEOUT, "generation_deadline_exceeded",
+                    "Recommendation generation exceeded its time limit; no recommendations were produced", runId, status);
+        }
+        if ("GENERATION_CAPACITY_REACHED".equals(code)) {
+            throw new RecommendationException(HttpStatus.SERVICE_UNAVAILABLE, "generation_capacity_reached",
+                    "Recommendation service is at capacity; no recommendations were produced", runId, status);
+        }
         throw new RecommendationException(HttpStatus.BAD_GATEWAY, "recommendation_generation_failed",
                 "Recommendation generation failed; no recommendations were produced", runId, status);
     }
 
     private void finishRun(long runId, String status, int completed, String code) {
-        jdbc.update("UPDATE ai_recommendation_runs SET status=?,completed_findings=?,failure_code=?,completed_at=CURRENT_TIMESTAMP "
+        jdbc.update("UPDATE ai_recommendation_runs SET status=?,completed_findings=?,failure_code=?,completed_at=CURRENT_TIMESTAMP,last_progress_at=CURRENT_TIMESTAMP "
                         + "WHERE run_id=? AND status='IN_PROGRESS'", status, completed, code, runId);
     }
 

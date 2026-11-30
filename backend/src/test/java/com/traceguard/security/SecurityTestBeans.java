@@ -38,6 +38,8 @@ class SecurityTestBeans {
                 new RoleEntity("ADMIN"), true));
         USERS.put("auditor", new UserEntity("auditor", "auditor@example.test", passwordEncoder.encode("password"),
                 new RoleEntity("AUDITOR"), true));
+        USERS.put("outsider", new UserEntity("outsider", "outsider@example.test", passwordEncoder.encode("password"),
+                new RoleEntity("DEVELOPER"), true));
         return (UserRepository) Proxy.newProxyInstance(
                 UserRepository.class.getClassLoader(),
                 new Class<?>[]{UserRepository.class},

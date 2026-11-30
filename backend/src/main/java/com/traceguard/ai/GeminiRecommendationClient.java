@@ -38,6 +38,7 @@ public class GeminiRecommendationClient implements RecommendationProvider {
     private final GeminiProperties properties;
     private final ObjectMapper objectMapper;
     private final ObjectReader strictReader;
+    private final TargetMetadataPrivacyFilter privacyFilter = new TargetMetadataPrivacyFilter();
 
     public GeminiRecommendationClient(RestClient geminiRestClient, GeminiProperties properties, ObjectMapper objectMapper) {
         this.restClient = geminiRestClient;
@@ -57,8 +58,9 @@ public class GeminiRecommendationClient implements RecommendationProvider {
         }
         try {
             // This serialized input is made exclusively from NormalizedFinding; no issue_samples are read.
-            List<Map<String, Object>> indexedFacts = java.util.stream.IntStream.range(0, findings.size())
-                    .mapToObj(index -> Map.<String, Object>of("findingIndex", index, "finding", findings.get(index)))
+            List<NormalizedFinding> filteredFindings = findings.stream().map(privacyFilter::filter).toList();
+            List<Map<String, Object>> indexedFacts = java.util.stream.IntStream.range(0, filteredFindings.size())
+                    .mapToObj(index -> Map.<String, Object>of("findingIndex", index, "finding", filteredFindings.get(index)))
                     .toList();
             String facts = objectMapper.writeValueAsString(Map.of("findings", indexedFacts));
             Map<String, Object> body = Map.of(

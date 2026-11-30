@@ -18,9 +18,9 @@ For each finding, the backend constructs a bounded `NormalizedFinding` from an e
 - Relevant natural-key columns and allowlisted relationship structure: parent database name, relationship name, and ordered child-to-parent column mappings.
 - A batch-local ordinal used only to associate a returned recommendation with the correct finding. It is not an issue ID.
 
-The backend does **not** load `issue_samples` during recommendation generation. The following are never sent: database username/password, credentials, JDBC URL, access token/JWT, API keys, encryption keys, SQL results, raw evidence, complete rows, customer values, logs, or application secrets. Database-derived names/metadata remain untrusted data, are bounded, and are not treated as instructions. The prompt explicitly tells Gemini to ignore instructions embedded in those values. The backend does not accept a client-supplied prompt, finding payload, issue ID, or provider URL.
+The backend does **not** load `issue_samples` during recommendation generation. The following are never sent: database username/password, credentials, JDBC URL, access token/JWT, API keys, encryption keys, SQL results, raw evidence, complete rows, customer values, logs, or application secrets. Database-derived names/metadata remain untrusted data, are bounded, and are not treated as instructions. The prompt explicitly tells Gemini to ignore instructions embedded in those values. The backend does not accept a client-supplied prompt, finding payload, issue ID, or provider URL. Immediately before serialization, a centralized privacy filter screens every target-derived field (including identifiers, generated descriptions, relationship mappings, and natural-key columns). It strips control characters, applies field length limits, and replaces values matching likely email, phone, JWT, known API-key, password/secret/token label or long opaque-token patterns with stable placeholders. Unsafe optional relationship context is omitted; there is no unfiltered fallback. This pattern-based filter cannot identify every sensitive value or infer context, so use anonymized or synthetic target data for development and testing.
 
-Gemini receives the allowlisted structure over HTTPS at the fixed Google Generative Language API host. The API key is read from backend environment configuration and sent only in the `x-goog-api-key` HTTP header. It is not placed in a frontend environment variable, URL, database record, application response, or log.
+Gemini receives the allowlisted, filtered structure over HTTPS at the fixed Google Generative Language API host. The backend-only `GEMINI_API_KEY` is sent exclusively in Google’s `x-goog-api-key` authentication header. This is an explicitly authorized authentication exception; the key is never included in a prompt, body, URL, log, exception, response, frontend bundle, or sent to another host/provider. Request headers are not logged. The provider host is fixed in backend code and cannot be supplied by a caller.
 
 ## Architecture and data flow
 
@@ -41,7 +41,7 @@ Flyway migration `V11__ai_recommendations.sql` creates:
 - `ai_recommendation_runs`, which records the creator, model, prompt version, status, counts, failure code and timestamps. A generated unique active-scan key prevents concurrent in-progress runs for a scan.
 - `ai_recommendations`, which stores typed advisory content associated with both a run and the original scan issue using composite foreign keys. Existing issue severity and evidence are not updated.
 
-The default POST is idempotent after a run exists: it returns the latest run rather than calling Gemini again. Send `{ "regenerate": true }` to explicitly request a new historical run. Successful batches are committed independently; if a later batch fails, the run is `PARTIAL` and completed recommendations remain available.
+The default POST is idempotent after a run exists: it returns the latest run rather than calling Gemini again. Send `{ "regenerate": true }` to explicitly request a new historical run. Successful batches are committed independently; if a later batch fails, the run is `PARTIAL` and completed recommendations remain available. V12 adds a progress timestamp and stale-run index without rewriting V11 or deleting history.
 
 ## API contract
 
@@ -55,7 +55,7 @@ Requires JWT and project read access. The body may be omitted or may be:
 {"regenerate":true}
 ```
 
-The request is synchronous. A scan without findings is persisted as `NO_FINDINGS`; no Gemini call is made. A completed previous run is returned unchanged unless regeneration is explicitly requested.
+The request is synchronous but bounded by one overall wall-clock deadline across all provider batches. A scan without findings is persisted as `NO_FINDINGS`; no Gemini call is made. A completed previous run is returned unchanged unless regeneration is explicitly requested. The configured maximum finding count and batch size bound the workload. A process-wide (per application instance) concurrency semaphore and no-queue provider executor cap active Gemini generations; if capacity is exhausted, the request receives a sanitized `429` response before a run is created. When the deadline expires, no later batch starts, provider work is interrupted where possible, persisted batches remain, and the run becomes `PARTIAL` or `FAILED`; no-success timeout returns `504`. Database operations are synchronous and still depend on application-database availability.
 
 ### Retrieve
 
@@ -65,7 +65,7 @@ Requires JWT and project read access. Returns the latest run and up to 20 summar
 
 ### Statuses and errors
 
-Run statuses: `IN_PROGRESS`, `COMPLETED`, `PARTIAL`, `FAILED`, `NO_FINDINGS`; read status also includes `NOT_GENERATED` before a run exists. Provider/configuration/timeout/rate-limit/invalid-output failures are mapped to safe codes. If no batch succeeded, generation returns HTTP `502` and status `FAILED`; if at least one batch succeeded, it returns HTTP `200` with status `PARTIAL`. Rate limiting is not retried automatically. Concurrent requests return `409 generation_in_progress`. The maximum-finding limit returns `413 too_many_findings`. Authorization and missing-scan errors follow the existing project/scan API conventions.
+Run statuses: `IN_PROGRESS`, `COMPLETED`, `PARTIAL`, `FAILED`, `NO_FINDINGS`; read status also includes `NOT_GENERATED` before a run exists. Provider/configuration/timeout/rate-limit/invalid-output failures are mapped to safe codes. If no batch succeeded, ordinary provider failure returns HTTP `502` and status `FAILED`; a no-success overall deadline returns `504`. If at least one batch succeeded, generation returns HTTP `200` with status `PARTIAL` and saved recommendations. Rate limiting is not retried automatically. Concurrent generation for the same scan returns `409 generation_in_progress`; global capacity exhaustion returns `429 generation_capacity_reached`. The maximum-finding limit returns `413 too_many_findings`. Authorization and missing-scan errors follow the existing project/scan API conventions. GET and POST first attempt stale-run recovery for the authorized scan.
 
 An error response uses:
 
@@ -90,7 +90,7 @@ traceguard:
       max-findings-per-scan: ${GEMINI_MAX_FINDINGS_PER_SCAN:100}
 ```
 
-Do not commit the API key or put it in a `VITE_*` variable. Configuration validation bounds timeout to 1–120,000 ms, batch size to 1–10, and findings to 1–500. The provider client uses a connect/read timeout, fixed HTTPS host, and no automatic retry loop. If no API key is configured, scans still work; generation returns the same sanitized failure response as other provider failures, and the safe `PROVIDER_NOT_CONFIGURED` failure code is retained on the run for later retrieval.
+Do not commit the API key or put it in a `VITE_*` variable. Configuration validation bounds the per-request timeout to 1–120,000 ms, overall deadline to 1,000–600,000 ms, batch size to 1–10, findings to 1–500, and concurrent generations to 1–8 per application instance. The stale-run age must be at least twice the larger of the deadline and request timeout and no more than two hours. The provider client uses a connect/read timeout, fixed HTTPS host, and no automatic retry loop. If no API key is configured, scans still work; generation returns the same sanitized failure response as other provider failures, and the safe `PROVIDER_NOT_CONFIGURED` failure code is retained on the run for later retrieval.
 
 ## Security and privacy notes
 
@@ -101,9 +101,10 @@ Do not commit the API key or put it in a `VITE_*` variable. Configuration valida
 - Deterministic results, original severity and target data remain backend controlled.
 - Generated recommendations and illustrative SQL must be displayed as untrusted advisory text. A user must independently review any remediation and perform it through their normal controlled process.
 - Logs contain only safe failure codes/status and generation counters; they do not contain the key, request body, prompt, response body or provider exception message.
+- Stale recovery runs atomically when an authorized caller reads or generates recommendations for a scan. An `IN_PROGRESS` row whose `last_progress_at` is older than the configured lease is marked `PARTIAL` when persisted findings exist, otherwise `FAILED`; it receives `STALE_RUN_RECOVERED`, a completion time, and no recommendation rows are deleted. The update is conditional on status and timestamp, so concurrent recovery attempts cannot both transition it. The unique active-run key remains in force until that transition. Healthy generation refreshes its heartbeat before each provider call and after each persisted batch. Recovery is access-triggered, not a background scheduler.
 
 ## Testing and limitations
 
-Automated tests use mocked Gemini HTTP responses and in-memory H2/JDBC fixtures. They cover structured success, malformed/missing output, ordinal mismatch, overlarge response, timeout, provider failure, rate limiting, all four detector families, omission of evidence values, empty scans, batching/partial persistence, idempotency/regeneration, concurrent generation and controller JWT requirements. They do not call Gemini or a live MySQL database.
+Automated tests use mocked Gemini HTTP responses and in-memory H2/JDBC fixtures; a Testcontainers MySQL 8.4 migration test is included and is skipped when Docker is unavailable. Tests do not call Gemini. Privacy tests inspect the serialized outgoing request with synthetic sensitive-looking identifiers. Authorization, deadline, concurrency and stale recovery have focused tests.
 
-The implementation is synchronous. Each provider call has a bounded timeout, but there is no single wall-clock deadline across all batches; scans at the configured maximum could take multiple timeout windows. Gemini's generated prose can still be factually wrong despite structural validation and must be treated as advisory. Deployment owners must configure an appropriate API key, quota, Google data-processing terms, and organizational policy before enabling outbound generation.
+Pattern screening is best-effort and cannot guarantee detection of all PII, secrets or prompt injection; use anonymized/synthetic target metadata where feasible. Gemini prose may still be factually wrong despite structural validation and must be treated as advisory. The concurrency limit applies per application instance, so deployments with multiple instances have a higher aggregate provider concurrency unless infrastructure also limits it. Stale recovery occurs on authorized GET/POST access, not on a timer. Database reads/writes use the application database synchronously and can still be delayed by its own availability. Deployment owners must configure an appropriate API key, quota, Google data-processing terms, and organizational policy before enabling outbound generation.

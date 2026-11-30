@@ -85,6 +85,39 @@ class GeminiRecommendationClientTest {
     }
 
     @Test
+    void filtersSensitiveTargetIdentifiersInTheSerializedGeminiRequest() {
+        var fixture = fixture();
+        fixture.server.expect(requestTo("https://generativelanguage.googleapis.com/v1beta/models/" + MODEL + ":generateContent"))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("line_items")))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("order_id")))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("redacted_related_table")))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("redacted_related_column")))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("redacted_database")))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("redacted_constraint")))
+                .andExpect(content().string(org.hamcrest.Matchers.containsString("description_withheld")))
+                .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("sensitive.person@example.test"))))
+                .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("4155552671"))))
+                .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("sk_live_"))))
+                .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("password_hash"))))
+                .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("refresh_token"))))
+                .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("test-key"))))
+                .andRespond(withSuccess(envelope(OUTPUT), MediaType.APPLICATION_JSON));
+
+        NormalizedFinding synthetic = new NormalizedFinding("ORPHAN_RECORD", "orphan-foreign-key",
+                "Sensitive token: abcdefghijklmnopqrstuvwxyz123456", "HIGH", "line_items", "order_id",
+                "customer_sensitive.person@example.test", "phone_+14155552671", 2, 100,
+                java.util.Map.of("parentDatabase", "prod_5558675309", "relationshipName", "refresh_token_access",
+                        "columnMappings", List.of(java.util.Map.of("ordinalPosition", 1,
+                                "columnName", "order_id", "referencedColumn", "password_hash"))),
+                List.of("sk_live_123456789012345678901234"));
+
+        List<RecommendationContent> response = fixture.client.generate(List.of(synthetic));
+
+        assertEquals(1, response.size());
+        fixture.server.verify();
+    }
+
+    @Test
     void mapsTimeoutWithoutExposingProviderDetails() {
         var fixture = fixture();
         fixture.server.expect(requestTo("https://generativelanguage.googleapis.com/v1beta/models/" + MODEL + ":generateContent"))

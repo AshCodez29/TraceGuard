@@ -15,10 +15,12 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -32,6 +34,7 @@ class RecommendationServiceTest {
     private RecommendationProvider provider;
     private RecommendationService service;
     private GeminiProperties properties;
+    private ExecutorService providerExecutor;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -51,6 +54,7 @@ class RecommendationServiceTest {
             sql.execute("CREATE TABLE ai_recommendation_runs(run_id BIGINT AUTO_INCREMENT PRIMARY KEY,scan_id BIGINT,created_by BIGINT,"
                     + "status VARCHAR(20),model_name VARCHAR(80),prompt_version VARCHAR(20),total_findings INT,completed_findings INT DEFAULT 0,"
                     + "failure_code VARCHAR(40),started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,completed_at TIMESTAMP,"
+                    + "last_progress_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
                     + "active_scan_id BIGINT GENERATED ALWAYS AS (CASE WHEN status='IN_PROGRESS' THEN scan_id ELSE NULL END),"
                     + "UNIQUE(active_scan_id))");
             sql.execute("CREATE TABLE ai_recommendations(recommendation_id BIGINT AUTO_INCREMENT PRIMARY KEY,run_id BIGINT,scan_id BIGINT,"
@@ -69,8 +73,14 @@ class RecommendationServiceTest {
         properties.setModel("gemini-test");
         properties.setBatchSize(5);
         properties.setMaxFindingsPerScan(100);
+        providerExecutor = Executors.newFixedThreadPool(2);
         service = new RecommendationService(jdbc, projects, provider, properties, new ObjectMapper(),
-                new DataSourceTransactionManager(dataSource));
+                new DataSourceTransactionManager(dataSource), new Semaphore(2), providerExecutor);
+    }
+
+    @AfterEach
+    void shutDownProviderExecutor() {
+        providerExecutor.shutdownNow();
     }
 
     @Test
@@ -148,6 +158,105 @@ class RecommendationServiceTest {
     }
 
     @Test
+    void overallDeadlineStopsLaterBatchAndPreservesEarlierBatch() throws Exception {
+        addFinding(251, "NULL_VALUE", "required-columns", "HIGH", "orders", "a", null, null, "{}", "2");
+        addFinding(252, "NULL_VALUE", "required-columns", "HIGH", "orders", "b", null, null, "{}", "2");
+        properties.setBatchSize(1);
+        properties.setOverallDeadlineMillis(150);
+        AtomicInteger calls = new AtomicInteger();
+        when(provider.generate(anyList())).thenAnswer(invocation -> {
+            if (calls.incrementAndGet() == 2) Thread.sleep(2_000);
+            return content(1);
+        });
+
+        RecommendationRunResponse response = service.generate(70, "owner", null);
+
+        assertEquals("PARTIAL", response.status());
+        assertEquals("DEADLINE_EXCEEDED", response.errorCode());
+        assertEquals(1, response.completedFindings());
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM ai_recommendations", Integer.class));
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void overallDeadlineWithNoSuccessfulBatchReturnsGatewayTimeout() throws Exception {
+        addFinding(253, "NULL_VALUE", "required-columns", "HIGH", "orders", "a", null, null, "{}", "2");
+        properties.setOverallDeadlineMillis(100);
+        when(provider.generate(anyList())).thenAnswer(invocation -> {
+            Thread.sleep(2_000);
+            return content(1);
+        });
+
+        RecommendationException error = assertThrows(RecommendationException.class,
+                () -> service.generate(70, "owner", null));
+
+        assertEquals(HttpStatus.GATEWAY_TIMEOUT, error.status());
+        assertEquals("FAILED", jdbc.queryForObject("SELECT status FROM ai_recommendation_runs", String.class));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM ai_recommendations", Integer.class));
+    }
+
+    @Test
+    void globalGenerationSlotsRejectDifferentScansWithoutCreatingRun() throws Exception {
+        addFinding(254, "NULL_VALUE", "required-columns", "HIGH", "orders", "a", null, null, "{}", "2");
+        addFindingForScan(71, 255, "NULL_VALUE", "required-columns", "HIGH", "orders", "b", "{}", "2");
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(provider.generate(anyList())).thenAnswer(invocation -> {
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return content(invocation.<List<NormalizedFinding>>getArgument(0).size());
+        });
+        service = new RecommendationService(jdbc, projects, provider, properties, new ObjectMapper(),
+                new DataSourceTransactionManager(dataSource), new Semaphore(1), providerExecutor);
+
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try {
+            Future<RecommendationRunResponse> first = caller.submit(() -> service.generate(70, "owner", null));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            RecommendationException capacity = assertThrows(RecommendationException.class,
+                    () -> service.generate(71, "owner", null));
+            assertEquals(HttpStatus.TOO_MANY_REQUESTS, capacity.status());
+            assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM ai_recommendation_runs WHERE scan_id=71", Integer.class));
+            release.countDown();
+            assertEquals("COMPLETED", first.get(5, TimeUnit.SECONDS).status());
+        } finally {
+            release.countDown();
+            caller.shutdownNow();
+        }
+    }
+
+    @Test
+    void staleRunRecoveryPreservesPartialRecommendationsAndMarksTerminalStatus() throws Exception {
+        addFinding(256, "NULL_VALUE", "required-columns", "HIGH", "orders", "a", null, null, "{}", "2");
+        long old = System.currentTimeMillis() - properties.getMaxActiveRunAgeMillis() - 10_000;
+        jdbc.update("INSERT INTO ai_recommendation_runs(run_id,scan_id,created_by,status,model_name,prompt_version,total_findings,completed_findings,started_at,last_progress_at) "
+                        + "VALUES(800,70,5,'IN_PROGRESS','gemini-test','1',1,1,?,?)", new java.sql.Timestamp(old), new java.sql.Timestamp(old));
+        jdbc.update("INSERT INTO ai_recommendations(run_id,scan_id,issue_id,recommended_priority,explanation,likely_causes,business_impact,"
+                        + "recommended_actions,risks,verification_steps,confidence,generated_at) VALUES(800,70,256,'HIGH','safe', '[\"cause\"]',"
+                        + "'impact','[]','[\"risk\"]','[\"verify\"]',0.7,CURRENT_TIMESTAMP)");
+
+        ScanRecommendationsResponse response = service.get(70, "owner", null);
+
+        assertEquals("PARTIAL", response.status());
+        assertEquals(1, response.latestRun().recommendations().size());
+        assertEquals("STALE_RUN_RECOVERED", jdbc.queryForObject("SELECT failure_code FROM ai_recommendation_runs WHERE run_id=800", String.class));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM ai_recommendations WHERE run_id=800", Integer.class));
+        verifyNoInteractions(provider);
+    }
+
+    @Test
+    void recentInProgressRunIsNotRecoveredAsStale() throws Exception {
+        long now = System.currentTimeMillis();
+        jdbc.update("INSERT INTO ai_recommendation_runs(run_id,scan_id,created_by,status,model_name,prompt_version,total_findings,started_at,last_progress_at) "
+                        + "VALUES(801,70,5,'IN_PROGRESS','gemini-test','1',0,?,?)", new java.sql.Timestamp(now), new java.sql.Timestamp(now));
+
+        ScanRecommendationsResponse response = service.get(70, "owner", null);
+
+        assertEquals("IN_PROGRESS", response.status());
+        assertNull(jdbc.queryForObject("SELECT failure_code FROM ai_recommendation_runs WHERE run_id=801", String.class));
+    }
+
+    @Test
     void defaultPostIsIdempotentAndExplicitRegenerationPreservesHistory() throws Exception {
         addFinding(301, "NULL_VALUE", "required-columns", "HIGH", "orders", "a", null, null, "{}", "1");
         when(provider.generate(anyList())).thenAnswer(invocation -> content(invocation.<List<NormalizedFinding>>getArgument(0).size()));
@@ -201,9 +310,19 @@ class RecommendationServiceTest {
 
     private void addFinding(long issueId, String type, String detector, String severity, String table,
             String column, String relatedTable, String relatedColumn, String context, String rows) throws Exception {
+        addFindingForScan(70, issueId, type, detector, severity, table, column, context, rows, relatedTable, relatedColumn);
+    }
+
+    private void addFindingForScan(long scanId, long issueId, String type, String detector, String severity, String table,
+            String column, String context, String rows) throws Exception {
+        addFindingForScan(scanId, issueId, type, detector, severity, table, column, context, rows, null, null);
+    }
+
+    private void addFindingForScan(long scanId, long issueId, String type, String detector, String severity, String table,
+            String column, String context, String rows, String relatedTable, String relatedColumn) throws Exception {
         int typeId = jdbc.queryForObject("SELECT issue_type_id FROM issue_types WHERE code=?", Integer.class, type);
         jdbc.update("INSERT INTO issues(issue_id,scan_id,issue_type_id,severity,table_name,column_name,related_table,related_column,affected_rows,total_rows) "
-                        + "VALUES(?,70,?,?,?,?,?,?,?,100)", issueId, typeId, severity, table, column, relatedTable, relatedColumn, Long.valueOf(rows));
+                        + "VALUES(?,?,?,?,?,?,?,?,?,100)", issueId, scanId, typeId, severity, table, column, relatedTable, relatedColumn, Long.valueOf(rows));
         jdbc.update("INSERT INTO issue_detection_context(issue_id,detector_type,rule_id,context_json) VALUES(?,?,?,?)",
                 issueId, detector, "777", context);
     }
