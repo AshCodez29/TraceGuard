@@ -5,7 +5,9 @@ import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.server.ResponseStatusException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.traceguard.datasource.OrphanDetectionService;
+import com.traceguard.datasource.DataSourceConnectionService;
+import com.traceguard.datasource.ScanDetectionService;
+import com.traceguard.datasource.SchemaDiscoveryService;
 
 import java.util.List;
 import java.util.Map;
@@ -24,8 +26,9 @@ class ProjectServiceAuthorizationTest {
     private ProjectService service;
 
     @BeforeEach void setUp() {
-        service = new ProjectService(jdbc, new ObjectMapper(), mock(OrphanDetectionService.class),
-                "unit-test-encryption-key", "localhost");
+        service = new ProjectService(jdbc, mock(ScanDetectionService.class),
+                mock(ScanFindingPersistenceService.class), mock(DataSourceConnectionService.class),
+                mock(SchemaDiscoveryService.class), "unit-test-encryption-key");
     }
 
     @Test void adminHasGlobalProjectWriteAccess() {

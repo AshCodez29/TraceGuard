@@ -2,11 +2,9 @@ package com.traceguard.datasource;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLTimeoutException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -19,68 +17,51 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
 
 @Service
-public class OrphanDetectionService {
+public class OrphanDetectionService implements ConnectionScopedDetector<OrphanDetectionResponse> {
     private static final int QUERY_TIMEOUT_SECONDS = 5;
     private static final int MAX_RELATIONSHIPS_TO_CHECK = 200;
     private static final int MAX_SKIPPED_DETAILS = 100;
     private static final int MAX_SAMPLE_VALUES = 5;
-    private static final int MAX_SAMPLE_VALUE_CHARS = 256;
     private static final int MAX_FOREIGN_KEY_COLUMNS = 16;
     private static final int MAX_RESPONSE_BYTES = 2_000_000;
 
-    private final DataSourceConnectionService secureConnections;
+    private final DetectionCoordinator coordinator;
     private final SchemaDiscoveryService schemaDiscovery;
     private final ObjectMapper objectMapper;
 
-    public OrphanDetectionService(DataSourceConnectionService secureConnections, SchemaDiscoveryService schemaDiscovery,
+    public OrphanDetectionService(DetectionCoordinator coordinator, SchemaDiscoveryService schemaDiscovery,
             ObjectMapper objectMapper) {
-        this.secureConnections = secureConnections;
+        this.coordinator = coordinator;
         this.schemaDiscovery = schemaDiscovery;
         this.objectMapper = objectMapper;
     }
 
     public OrphanDetectionResponse detect(SchemaDiscoveryRequest request) {
-        return secureConnections.withReadOnlyConnection(request.connectionRequest(),
-                connection -> detectInSnapshot(connection, request.database()));
+        DetectionRunResult result = coordinator.execute(request, List.of(this));
+        return (OrphanDetectionResponse) result.detectorResults().get(name());
     }
 
-    private OrphanDetectionResponse detectInSnapshot(Connection connection, String database) throws SQLException {
-        beginConsistentRead(connection);
+    @Override
+    public String name() {
+        return "orphan-detection";
+    }
+
+    @Override
+    public OrphanDetectionResponse detect(DetectionExecutionContext context, String database) throws SQLException {
         try {
-            OrphanDetectionResponse result = detect(connection, database);
+            OrphanDetectionResponse result = runOrphanDetection(context, database);
             if (objectMapper.writeValueAsBytes(result).length > MAX_RESPONSE_BYTES) {
                 throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE,
                         "Orphan detection response exceeds the size limit");
             }
-            connection.commit();
             return result;
         } catch (JsonProcessingException serializationFailure) {
-            try { connection.rollback(); } catch (SQLException rollbackFailure) { serializationFailure.addSuppressed(rollbackFailure); }
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "Could not format orphan detection response");
-        } catch (SQLException | RuntimeException failure) {
-            try { connection.rollback(); } catch (SQLException rollbackFailure) { failure.addSuppressed(rollbackFailure); }
-            throw failure;
         }
     }
 
-    private static void beginConsistentRead(Connection connection) throws SQLException {
-        // MySQL repeatable-read provides one snapshot for transactional tables (for example InnoDB).
-        // Nontransactional engines cannot provide this guarantee; this endpoint does not change engines.
-        var metadata = connection.getMetaData();
-        if (!metadata.supportsTransactions()) throw new SQLException("Target does not support read transactions");
-        if (!connection.getAutoCommit()) throw new SQLException("Target connection already has an active transaction");
-        int current = connection.getTransactionIsolation();
-        if (current < Connection.TRANSACTION_REPEATABLE_READ) {
-            if (!metadata.supportsTransactionIsolationLevel(Connection.TRANSACTION_REPEATABLE_READ)) {
-                throw new SQLException("Target does not support repeatable-read isolation");
-            }
-            connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
-        }
-        connection.setAutoCommit(false);
-    }
-
-    private OrphanDetectionResponse detect(Connection connection, String database) throws SQLException {
-        SchemaDiscoveryResponse schema = schemaDiscovery.extract(connection, database);
+    private OrphanDetectionResponse runOrphanDetection(DetectionExecutionContext context, String database) throws SQLException {
+        SchemaDiscoveryResponse schema = context.discoverSchema(schemaDiscovery, database);
         List<SchemaDiscoveryResponse.RelationshipMetadata> relationships = schema.relationships().stream()
                 .sorted(Comparator.comparing(SchemaDiscoveryResponse.RelationshipMetadata::table,
                                 Comparator.nullsLast(String.CASE_INSENSITIVE_ORDER))
@@ -113,24 +94,42 @@ public class OrphanDetectionService {
                 continue;
             }
 
-            long orphanCount = countOrphans(connection, database, relationship, mappings);
+            long orphanCount = countOrphans(context, database, relationship, mappings);
             checkedCount++;
             if (orphanCount > 0) {
-                List<List<String>> tuples = sampleOrphans(connection, database, relationship, mappings);
+                List<List<String>> tuples = sampleOrphans(context, database, relationship, mappings);
                 List<OrphanDetectionResponse.ColumnMapping> responseMappings = responseMappings(mappings);
                 boolean scalar = mappings.size() == 1;
+                long totalRows = context.rowCount(relationship.table());
                 findings.add(new OrphanDetectionResponse.Finding(relationship.name(), relationship.table(),
                         scalar ? mappings.get(0).columnName() : null, relationship.referencedDatabase(),
                         relationship.referencedTable(), scalar ? mappings.get(0).referencedColumn() : null,
                         orphanCount, scalar ? tuples.stream().map(tuple -> tuple.get(0)).toList() : List.of(),
                         responseMappings, tuples));
+                List<Map<String, Object>> evidence = tuples.stream().map(tuple -> {
+                    Map<String, Object> sample = new LinkedHashMap<>();
+                    for (int index = 0; index < mappings.size(); index++) {
+                        sample.put(mappings.get(index).columnName(), tuple.get(index));
+                    }
+                    return sample;
+                }).toList();
+                context.addFinding(new DetectionFinding("orphan-foreign-key", "ORPHAN_RECORD", "HIGH",
+                        relationship.table(), scalar ? mappings.get(0).columnName() : null,
+                        relationship.referencedTable(), scalar ? mappings.get(0).referencedColumn() : null,
+                        orphanCount, totalRows, relationship.name(), evidence, Map.of(
+                                "parentDatabase", relationship.referencedDatabase(),
+                                "relationshipName", relationship.name() == null ? "" : relationship.name(),
+                                "columnMappings", responseMappings.stream().map(mapping -> Map.of(
+                                        "ordinalPosition", mapping.ordinalPosition(),
+                                        "columnName", mapping.childColumn(),
+                                        "referencedColumn", mapping.parentColumn())).toList())));
             }
         }
         return new OrphanDetectionResponse("mysql", database, checkedCount, skippedCount,
                 List.copyOf(findings), List.copyOf(skippedDetails));
     }
 
-    private long countOrphans(Connection connection, String database,
+    private long countOrphans(DetectionExecutionContext context, String database,
             SchemaDiscoveryResponse.RelationshipMetadata relationship,
             List<SchemaDiscoveryResponse.RelationshipColumnMetadata> mappings) throws SQLException {
         StringBuilder sql = new StringBuilder("SELECT COUNT(*) FROM ").append(quoteIdentifier(relationship.table())).append(" c WHERE ");
@@ -140,19 +139,18 @@ public class OrphanDetectionService {
                 .append(" p WHERE ");
         appendEqualityPredicates(sql, mappings);
         sql.append(')');
-        try (Statement statement = connection.createStatement()) {
-            statement.setQueryTimeout(QUERY_TIMEOUT_SECONDS);
-            try (ResultSet result = statement.executeQuery(sql.toString())) {
+        try {
+            return context.query(sql.toString(), QUERY_TIMEOUT_SECONDS, result -> {
                 if (!result.next()) throw new SQLException("Orphan count query returned no result");
                 return result.getLong(1);
-            }
+            });
         } catch (SQLException failure) {
             if (isTimeout(failure)) throw queryTimedOut();
             throw failure;
         }
     }
 
-    private List<List<String>> sampleOrphans(Connection connection, String database,
+    private List<List<String>> sampleOrphans(DetectionExecutionContext context, String database,
             SchemaDiscoveryResponse.RelationshipMetadata relationship,
             List<SchemaDiscoveryResponse.RelationshipColumnMetadata> mappings) throws SQLException {
         StringBuilder sql = new StringBuilder("SELECT DISTINCT ");
@@ -173,21 +171,20 @@ public class OrphanDetectionService {
         }
         sql.append(" LIMIT ").append(MAX_SAMPLE_VALUES);
 
-        List<List<String>> samples = new ArrayList<>();
-        try (Statement statement = connection.createStatement()) {
-            statement.setQueryTimeout(QUERY_TIMEOUT_SECONDS);
-            try (ResultSet result = statement.executeQuery(sql.toString())) {
+        try {
+            return context.query(sql.toString(), QUERY_TIMEOUT_SECONDS, result -> {
+                List<List<String>> samples = new ArrayList<>();
                 while (samples.size() < MAX_SAMPLE_VALUES && result.next()) {
                     List<String> tuple = new ArrayList<>(mappings.size());
-                    for (int i = 0; i < mappings.size(); i++) tuple.add(boundEvidence(result.getString(i + 1)));
+                    for (int i = 0; i < mappings.size(); i++) tuple.add(result.getBoundedString(i + 1));
                     samples.add(List.copyOf(tuple));
                 }
-            }
+                return List.copyOf(samples);
+            });
         } catch (SQLException failure) {
             if (isTimeout(failure)) throw queryTimedOut();
             throw failure;
         }
-        return List.copyOf(samples);
     }
 
     private static void appendNonNullPredicates(StringBuilder sql,
@@ -214,13 +211,6 @@ public class OrphanDetectionService {
     }
 
     private static String quoteIdentifier(String identifier) { return "`" + identifier.replace("`", "``") + "`"; }
-
-    private static String boundEvidence(String value) {
-        if (value == null) return "<NULL>";
-        String sanitized = value.chars().map(character -> Character.isISOControl(character) ? '?' : character)
-                .collect(StringBuilder::new, StringBuilder::appendCodePoint, StringBuilder::append).toString();
-        return sanitized.length() <= MAX_SAMPLE_VALUE_CHARS ? sanitized : sanitized.substring(0, MAX_SAMPLE_VALUE_CHARS);
-    }
 
     private static boolean isTimeout(SQLException failure) {
         return failure instanceof SQLTimeoutException || "HYT00".equals(failure.getSQLState())

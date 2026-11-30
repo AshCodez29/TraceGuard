@@ -1,0 +1,30 @@
+// One place for HTTP: base URL from env, Bearer JWT, 401/403 handling. Contract: backend FRONTEND_INTEGRATION_GUIDE.md
+const BASE = import.meta.env.VITE_API_BASE_URL || '';
+export const TOKEN_KEY = 'tg_token';
+
+export async function request(path, { method = 'GET', body } = {}) {
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  let res;
+  try {
+    res = await fetch(BASE + path, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new Error('Cannot reach the server. Check VITE_API_BASE_URL and that the backend is running.');
+  }
+  if (res.status === 204) return null;
+  let data = null;
+  try { data = await res.json(); } catch { /* non-JSON body */ }
+  if (res.status === 401 && path !== '/api/auth/login') {
+    window.dispatchEvent(new Event('tg:unauth'));
+    throw new Error('Session expired. Please sign in again.');
+  }
+  if (!res.ok) {
+    const e = new Error(data?.message || (res.status === 403 ? 'You do not have permission to do this.' : `Request failed (${res.status})`));
+    e.status = res.status;
+    throw e;
+  }
+  return data;
+}

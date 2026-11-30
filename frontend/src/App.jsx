@@ -1,96 +1,62 @@
-import { Navigate, Outlet, Route, Routes, useLocation, useParams } from 'react-router';
-import Login from './pages/Login.jsx';
-import Dashboard from './pages/Dashboard.jsx';
-import UserManagement from './pages/UserManagement.jsx';
-import ProjectManagement from './pages/ProjectManagement.jsx';
-import DatabaseConnections from './pages/DatabaseConnections.jsx';
-import ScanHistory from './pages/ScanHistory.jsx';
-import SchemaExplorer from './pages/SchemaExplorer.jsx';
-import IntegrityScanner from './pages/IntegrityScanner.jsx';
-import IntegrityResults from './pages/IntegrityResults.jsx';
-import Traceability from './pages/Traceability.jsx';
-import SecurityAnalysis from './pages/SecurityAnalysis.jsx';
-import Reports from './pages/Reports.jsx';
-import Settings from './pages/Settings.jsx';
-import ProjectCreation from './pages/ProjectCreation.jsx';
-import ProjectOverview from './pages/ProjectOverview.jsx';
-import { MyProjects, AssignedProjects } from './pages/ProjectLists.jsx';
-import Header from './components/common/Header.jsx';
-import Sidebar from './components/common/Sidebar.jsx';
-import StatusBar from './components/common/StatusBar.jsx';
-import FindingDetails from './components/integrity/FindingDetails.jsx';
-import SchemaDetails from './components/schema/SchemaDetails.jsx';
-import { RequireAuth } from './components/common/ProtectedRoute.jsx';
-import { WorkspaceProvider, useWorkspace } from './context/WorkspaceContext.jsx';
-import { useProjects } from './context/ProjectContext.jsx';
-import { useAuth } from './context/AuthContext.jsx';
+import { useState } from 'react';
+import { NavLink, Link, Navigate, Route, Routes, useNavigate } from 'react-router-dom';
+import { useAuth } from './auth/AuthContext';
+import { Icon } from './components/ui';
+import { useProject } from './project/ProjectContext';
+import { Overview, Projects, Scans, Schema, Findings, Soon, Users, Profile } from './pages/Pages';
+import Login from './pages/Login';
 
-function AppFrame() {
-  const location = useLocation();
-  const { selectedFindingId, setSelectedFindingId, selectedTable, setSelectedTable } = useWorkspace();
-  const showDetails = /\/(integrity|schema)$/.test(location.pathname);
-  const isSchema = location.pathname.endsWith('/schema');
-  return <div id="app">
-    <Header />
-    <div className={`body ${showDetails ? '' : 'n2'}`}>
-      <Sidebar />
-      <main className="mid"><div className="ctr"><Outlet /></div></main>
-      {showDetails && <aside className="rp gl" aria-live="polite">{isSchema ? <SchemaDetails tableName={selectedTable} /> : <FindingDetails selectedId={selectedFindingId} />}</aside>}
-    </div>
-    <StatusBar />
-  </div>;
-}
-
-function AppLayout() { return <WorkspaceProvider><AppFrame /></WorkspaceProvider>; }
-
-function ProjectAccessGuard() {
-  const { projectId } = useParams(); const { accessibleProjects, loading } = useProjects();
-  if (loading) return <div className="gl empty-state">Loading project access…</div>;
-  return accessibleProjects.some((project) => project.id === projectId) ? <Outlet /> : <Navigate to="/dashboard" replace />;
-}
-
-function ProjectCreationRoute() {
-  const { hasPermission } = useAuth();
-  return hasPermission('projects.create') ? <ProjectCreation /> : <Navigate to="/dashboard" replace />;
-}
-
-function PermissionPage({ permission, children }) {
-  const { hasPermission } = useAuth();
-  return hasPermission(permission) ? children : <Navigate to="/dashboard" replace />;
-}
-
-function AppRoutes() {
-  return <Routes>
-    <Route path="/login" element={<Login />} />
-    <Route element={<RequireAuth />}>
-      <Route element={<AppLayout />}>
-        <Route index element={<Navigate to="/dashboard" replace />} />
-        <Route path="dashboard" element={<Dashboard />} />
-        <Route path="users" element={<PermissionPage permission="users.manage"><UserManagement /></PermissionPage>} />
-        <Route path="project-management" element={<PermissionPage permission="projects.manage"><ProjectManagement /></PermissionPage>} />
-        <Route path="my-projects" element={<PermissionPage permission="projects.viewOwnShared"><MyProjects /></PermissionPage>} />
-        <Route path="assigned-projects" element={<PermissionPage permission="projects.viewAssigned"><AssignedProjects /></PermissionPage>} />
-        <Route path="connections" element={<PermissionPage permission="connections.view"><DatabaseConnections /></PermissionPage>} />
-        <Route path="scan-history" element={<PermissionPage permission="scan.history"><ScanHistory /></PermissionPage>} />
-        <Route path="reports" element={<PermissionPage permission="reports.view"><Reports /></PermissionPage>} />
-        <Route path="settings" element={<PermissionPage permission="settings.manage"><Settings /></PermissionPage>} />
-        <Route path="projects/new" element={<ProjectCreationRoute />} />
-        <Route path="projects/:projectId" element={<ProjectAccessGuard />}>
-          <Route index element={<Navigate to="overview" replace />} />
-          <Route path="overview" element={<ProjectOverview />} />
-          <Route path="schema" element={<PermissionPage permission="schema.view"><SchemaExplorer /></PermissionPage>} />
-          <Route path="integrity" element={<PermissionPage permission="findings.view"><IntegrityResults /></PermissionPage>} />
-          <Route path="integrity-scanner" element={<PermissionPage permission="scan.start"><IntegrityScanner /></PermissionPage>} />
-          <Route path="traceability" element={<PermissionPage permission="traceability.view"><Traceability /></PermissionPage>} />
-          <Route path="security" element={<PermissionPage permission="security.view"><SecurityAnalysis /></PermissionPage>} />
-          <Route path="reports" element={<PermissionPage permission="reports.view"><Reports /></PermissionPage>} />
-        </Route>
-        <Route path="*" element={<Navigate to="/dashboard" replace />} />
-      </Route>
-    </Route>
-  </Routes>;
-}
+const NAV = [
+  ['/overview', 'Overview', 'home'], ['/projects', 'Projects', 'conn'], ['/scans', 'Scans & analysis', 'scan'], ['/schema', 'Schema explorer', 'schema'],
+  ['/traceability', 'Traceability', 'trace'], ['/findings', 'Findings', 'find'], ['/advisor', 'AI advisor', 'ai'], ['/reports', 'Reports', 'rep'],
+];
 
 export default function App() {
-  return <AppRoutes />;
+  const { user, logout, can } = useAuth();
+  const { projects, project, select } = useProject();
+  const [menu, setMenu] = useState(false);
+  const [theme, setTheme] = useState(document.documentElement.dataset.theme || '');
+  const nav = useNavigate();
+  if (!user) return <Login />;
+  const pick = (t) => { document.documentElement.dataset.theme = t; setTheme(t); };
+  return (
+    <>
+      <header className="top">
+        <div className="logo"><i><Icon k="home" /></i>TraceGuard</div>
+        <label className="search"><Icon k="proj" /><select aria-label="Current project" value={project?.project_id || ''} onChange={(e) => select(Number(e.target.value))} style={{ flex: 1, background: 'transparent' }}><option value="" disabled>Select a project…</option>{projects.map((p) => <option key={p.project_id} value={p.project_id}>{p.name}</option>)}</select></label>
+        <div className="tools">
+          <button className="ib" aria-label="Notifications"><Icon k="bell" /></button>
+          <button className={`ib${menu ? ' on' : ''}`} aria-label="Account menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><Icon k="gear" /></button>
+          <div className="av" title={`${user.username} · ${user.role}`}>{user.username[0].toUpperCase()}</div>
+        </div>
+      </header>
+      {menu && (
+        <div className="menu" role="menu" onClick={() => setMenu(false)}>
+          <div className="mh"><div className="av">{user.username[0].toUpperCase()}</div><div><b style={{ fontWeight: 500 }}>{user.username}</b><div className="sub">{user.role}</div></div></div>
+          <Link to="/profile" role="menuitem"><Icon k="user" />Profile</Link>
+          <div className="mt" onClick={(e) => e.stopPropagation()}><span style={{ flex: 1 }}>Theme</span>
+            <div className="seg"><button className={theme === 'dark' ? 'on' : ''} onClick={() => pick('dark')}>Dark</button><button className={theme === 'light' ? 'on' : ''} onClick={() => pick('light')}>Light</button></div></div>
+          <button role="menuitem" className="out" onClick={async () => { await logout(); nav('/'); }}><Icon k="out" />Log out</button>
+        </div>
+      )}
+      <div className="shell">
+        <nav className="rail" aria-label="Main">
+          {NAV.map(([to, l, ic]) => <NavLink key={to} to={to} data-l={l} aria-label={l} className={({ isActive }) => (isActive ? 'on' : '')}><Icon k={ic} /></NavLink>)}
+          {can('ADMIN') && <><div className="sp" /><NavLink to="/users" data-l="User management" aria-label="User management" className={({ isActive }) => (isActive ? 'on' : '')}><Icon k="users" /></NavLink></>}
+        </nav>
+        <main>
+          <Routes>
+            <Route path="/" element={<Navigate to="/overview" replace />} />
+            <Route path="/overview" element={<Overview />} /><Route path="/projects" element={<Projects />} />
+            <Route path="/scans" element={<Scans />} /><Route path="/schema" element={<Schema />} />
+            <Route path="/traceability" element={<Soon title="Traceability" note="The backend has no traceability endpoint yet." />} /><Route path="/findings" element={<Findings />} />
+            <Route path="/advisor" element={<Soon title="AI advisor" note="No AI explanation endpoint exists yet. Explanations will appear here and inside each finding once it does." />} /><Route path="/reports" element={<Soon title="Reports" note="The backend has no report or download endpoint yet." />} />
+            <Route path="/users" element={can('ADMIN') ? <Users /> : <Navigate to="/overview" replace />} />
+            <Route path="/profile" element={<Profile />} />
+            <Route path="*" element={<div className="empty">Page not found.</div>} />
+          </Routes>
+        </main>
+      </div>
+    </>
+  );
 }

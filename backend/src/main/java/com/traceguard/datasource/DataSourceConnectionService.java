@@ -3,6 +3,7 @@ package com.traceguard.datasource;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
@@ -54,12 +55,49 @@ public class DataSourceConnectionService {
 
     public ConnectionValidationResponse validate(ConnectionValidationRequest request) {
         return withReadOnlyConnection(request, connection -> {
-            try (Statement statement = connection.createStatement()) {
-                statement.setQueryTimeout(5);
-                statement.execute("SELECT 1");
-            }
-            return new ConnectionValidationResponse(true, "mysql", request.host(), request.database(), "Connection successful");
+            validateConnection(request, connection, false);
+            return success(request);
         });
+    }
+
+    public ConnectionValidationResponse validateReadOnly(ConnectionValidationRequest request) {
+        return withReadOnlyConnection(request, connection -> {
+            validateConnection(request, connection, true);
+            return success(request);
+        });
+    }
+
+    private static ConnectionValidationResponse success(ConnectionValidationRequest request) {
+        return new ConnectionValidationResponse(true, "mysql", request.host(), request.database(), "Connection successful");
+    }
+
+    private void validateConnection(ConnectionValidationRequest request, Connection connection,
+            boolean requireReadOnlyAccount) throws SQLException {
+        if (requireReadOnlyAccount) assertReadOnlyTarget(connection);
+        try (Statement statement = connection.createStatement()) {
+            statement.setQueryTimeout(5);
+            statement.execute("SELECT 1");
+        }
+    }
+
+    void assertReadOnlyTarget(Connection connection) throws SQLException {
+        boolean hasSelect = false;
+        try (Statement statement = connection.createStatement()) {
+            statement.setQueryTimeout(5);
+            try (ResultSet grants = statement.executeQuery("SHOW GRANTS FOR CURRENT_USER()")) {
+                while (grants.next()) {
+                    String grant = grants.getString(1);
+                    if (grant == null) continue;
+                    grant = grant.trim().toUpperCase(Locale.ROOT);
+                    if (grant.matches("GRANT (USAGE|SELECT(, SELECT)*) ON .*")) {
+                        if (grant.startsWith("GRANT SELECT")) hasSelect = true;
+                    } else if (grant.startsWith("GRANT ")) {
+                        throw new SQLException("Target account has non-read-only grants");
+                    }
+                }
+            }
+        }
+        if (!hasSelect) throw new SQLException("Target account does not have a read-only SELECT grant");
     }
 
     <T> T withReadOnlyConnection(ConnectionValidationRequest request, ReadOnlyConnectionWork<T> work) {

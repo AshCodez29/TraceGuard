@@ -23,6 +23,13 @@ traceguard:
   organization-name: ${TRACEGUARD_ORGANIZATION:Northwind Labs}
   llm:
     api-key: ${LLM_API_KEY}
+  ai:
+    gemini:
+      api-key: ${GEMINI_API_KEY:}
+      model: ${GEMINI_MODEL:gemini-3.8-flash}
+      timeout-millis: ${GEMINI_TIMEOUT_MILLIS:20000}
+      batch-size: ${GEMINI_BATCH_SIZE:5}
+      max-findings-per-scan: ${GEMINI_MAX_FINDINGS_PER_SCAN:100}
   cors-origins: http://localhost:5173
   allowed-target-hosts: localhost,127.0.0.1,mysql
   allowed-target-cidrs: ${TRACEGUARD_ALLOWED_TARGET_CIDRS:127.0.0.1/32,::1/128}

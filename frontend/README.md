@@ -1,14 +1,10 @@
-# TraceGuard frontend
+# TraceGuard Frontend
+React 18 + Vite + react-router. Design follows TraceGuard.html (dark/lime, light theme toggle).
 
-This is a Vite React app. Do not open `index.html` directly from Finder; the browser cannot load the JSX source modules from a `file://` URL.
+    npm install
+    npm run dev        # http://localhost:5173  (backend CORS allows this origin)
 
-From this folder, run:
-
-```sh
-npm install
-npm run dev
-```
-
-Open the local URL Vite prints, with `/login?dev=1` at the end (for example, `http://localhost:5173/login?dev=1`). In the local development preview, any password works and the role selector switches between Developer, Admin, and Auditor sample views. Preview data is illustrative and does not connect to Northwind.
-
-For a production backend, configure `VITE_API_BASE_URL`, start the backend, and sign in with a backend account. Do not use the preview login for a live deployment.
+Set `VITE_API_BASE_URL` in `.env` (see `.env.example`). Contract: backend `FRONTEND_INTEGRATION_GUIDE.md`.
+Auth: `accessToken` kept in sessionStorage, sent as `Authorization: Bearer`; 401 signs out, 403 shows a message.
+Role checks in the UI are convenience only; the backend enforces permissions.
+Not available (no backend endpoint): traceability, reports, AI explanations, dashboard aggregates, fixes.
