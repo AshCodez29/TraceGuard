@@ -8,7 +8,7 @@ import Login from './pages/Login';
 
 const NAV = [
   ['/overview', 'Overview', 'home'], ['/projects', 'Projects', 'conn'], ['/scans', 'Scans & analysis', 'scan'], ['/schema', 'Schema explorer', 'schema'],
-  ['/traceability', 'Traceability', 'trace'], ['/findings', 'Findings', 'find'], ['/advisor', 'AI advisor', 'ai'], ['/reports', 'Reports', 'rep'],
+  ['/traceability', 'Traceability', 'trace'], ['/findings', 'Findings & AI recommendations', 'ai'], ['/reports', 'Reports', 'rep'],
 ];
 
 export default function App() {
@@ -25,7 +25,6 @@ export default function App() {
         <div className="logo"><i><Icon k="home" /></i>TraceGuard</div>
         <label className="search"><Icon k="proj" /><select aria-label="Current project" value={project?.project_id || ''} onChange={(e) => select(Number(e.target.value))} style={{ flex: 1, background: 'transparent' }}><option value="" disabled>Select a project…</option>{projects.map((p) => <option key={p.project_id} value={p.project_id}>{p.name}</option>)}</select></label>
         <div className="tools">
-          <button className="ib" aria-label="Notifications"><Icon k="bell" /></button>
           <button className={`ib${menu ? ' on' : ''}`} aria-label="Account menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><Icon k="gear" /></button>
           <div className="av" title={`${user.username} · ${user.role}`}>{user.username[0].toUpperCase()}</div>
         </div>
@@ -50,7 +49,7 @@ export default function App() {
             <Route path="/overview" element={<Overview />} /><Route path="/projects" element={<Projects />} />
             <Route path="/scans" element={<Scans />} /><Route path="/schema" element={<Schema />} />
             <Route path="/traceability" element={<Soon title="Traceability" note="The backend has no traceability endpoint yet." />} /><Route path="/findings" element={<Findings />} />
-            <Route path="/advisor" element={<Soon title="AI advisor" note="No AI explanation endpoint exists yet. Explanations will appear here and inside each finding once it does." />} /><Route path="/reports" element={<Soon title="Reports" note="The backend has no report or download endpoint yet." />} />
+            <Route path="/advisor" element={<Navigate to="/findings" replace />} /><Route path="/reports" element={<Soon title="Reports" note="The backend has no report or download endpoint yet." />} />
             <Route path="/users" element={can('ADMIN') ? <Users /> : <Navigate to="/overview" replace />} />
             <Route path="/profile" element={<Profile />} />
             <Route path="*" element={<div className="empty">Page not found.</div>} />
