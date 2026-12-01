@@ -60,48 +60,94 @@ const ScanTable = ({ d, onPick, projectNames = {} }) => (
     <tbody>{d.map((x) => <tr key={`${x.project_id}-${x.scan_id}`}><td>#{x.scan_id}</td><td>{projectNames[x.project_id] || x.project_name || '—'}</td><td>{fmt(x.started_at)}</td><td>{fmt(x.finished_at)}</td><td>{Number(x.issues_found || 0)}</td><td><ScanChip s={x.status} />{x.error_message && <div className="sub">{x.error_message}</div>}</td><td>{onPick && <button className="btn ghost" onClick={() => onPick(x)}>View findings</button>}</td></tr>)}</tbody></table>
 );
 
+const emptyOverviewSummary = () => ({ projects: [], scans: [], recentScans: [], findings: [], failures: [], findingFailures: 0 });
+
+export async function loadOverviewSummary(projects, overviewApi = api) {
+  const accessibleProjects = Array.isArray(projects) ? projects.filter((project) => project && typeof project === 'object') : [];
+  if (!accessibleProjects.length) return emptyOverviewSummary();
+
+  const projectResults = await Promise.all(accessibleProjects.map(async (project) => {
+    try {
+      const scans = await overviewApi.scans(project.project_id);
+      if (!Array.isArray(scans)) throw new Error('Scan history returned an unexpected response.');
+      return { project, scans };
+    } catch (error) {
+      return { project, scans: [], error };
+    }
+  }));
+  const projectById = Object.fromEntries(accessibleProjects.map((project) => [project.project_id, project]));
+  const scans = projectResults.flatMap(({ project, scans: projectScans }) => projectScans.map((scan) => ({
+    ...scan,
+    project_id: project.project_id,
+    project_name: project.name,
+  }))).sort((a, b) => scanTime(b) - scanTime(a));
+  const recentScans = scans.slice(0, 5);
+  const findingResults = await Promise.all(recentScans.map(async (scan) => {
+    try {
+      const findings = await overviewApi.scanIssues(scan.scan_id);
+      if (!Array.isArray(findings)) throw new Error('Findings returned an unexpected response.');
+      return findings.map((finding) => ({
+        ...finding,
+        project_id: scan.project_id,
+        project_name: projectById[scan.project_id]?.name || scan.project_name,
+      }));
+    } catch (error) {
+      return [{ loadError: error?.message || 'Findings could not be loaded.', scan_id: scan.scan_id }];
+    }
+  }));
+  const findings = findingResults.flat().filter((finding) => !finding.loadError)
+    .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+
+  return {
+    projects: projectResults,
+    scans,
+    recentScans,
+    findings: findings.slice(0, 8),
+    failures: projectResults.filter((result) => result.error).map((result) => result.project.name || 'Unnamed project'),
+    findingFailures: findingResults.flat().filter((finding) => finding.loadError).length,
+  };
+}
+
+export function OverviewContent({ data, onOpenScan, onOpenProject }) {
+  const raw = data && typeof data === 'object' ? data : {};
+  const projects = Array.isArray(raw.projects) ? raw.projects.filter((result) => result?.project && typeof result.project === 'object') : [];
+  const scans = Array.isArray(raw.scans) ? raw.scans.filter((scan) => scan && typeof scan === 'object') : [];
+  const recentScans = Array.isArray(raw.recentScans)
+    ? raw.recentScans.filter((scan) => scan && typeof scan === 'object')
+    : scans.slice(0, 5);
+  const findings = Array.isArray(raw.findings) ? raw.findings.filter((finding) => finding && typeof finding === 'object') : [];
+  const failures = Array.isArray(raw.failures) ? raw.failures.filter((failure) => typeof failure === 'string' && failure.length > 0) : [];
+  const findingFailures = Number.isFinite(Number(raw.findingFailures)) ? Math.max(0, Number(raw.findingFailures)) : 0;
+
+  return <>
+    {failures.length > 0 && <div className="banner" role="status">Scan history could not be loaded for: {failures.join(', ')}. Other project data is shown.</div>}
+    {findingFailures > 0 && <div className="banner" role="status">Findings could not be loaded for {findingFailures} recent scan(s). The remaining results are shown.</div>}
+    <div className="grid g4">
+      <div className="card stat hi"><span>Accessible projects</span><div><b>{projects.length}</b></div></div>
+      <div className="card stat"><span>Recent scans shown</span><div><b>{recentScans.length}</b></div><span className="sub">Latest five across accessible projects</span></div>
+      <div className="card stat"><span>Findings in recent scans</span><div><b>{recentScans.reduce((n, scan) => n + Number(scan.issues_found || 0), 0)}</b></div><span className="sub">Backend issue counts</span></div>
+    </div>
+    <div className="card" style={{ marginTop: 16 }}><h3>Projects</h3>{projects.map(({ project, scans: projectScans }) => {
+      const newest = latest(Array.isArray(projectScans) ? projectScans : []);
+      return <div className="row" key={project.project_id}><div className="t"><b>{project.name || 'Unnamed project'}</b><span>{newest ? `Latest scan #${newest.scan_id} · ${Number(newest.issues_found || 0)} issues · ${fmt(newest.finished_at || newest.started_at)}` : 'No scans yet'}</span></div>{newest ? <ScanChip s={newest.status} /> : <Chip tone="LOW">No scans</Chip>}<button className="btn ghost" onClick={() => onOpenProject?.(project.project_id)}>Open project</button></div>;
+    })}{projects.length === 0 && <div className="empty">No project summaries are available yet.</div>}</div>
+    <div className="card tbl" style={{ marginTop: 16 }}><h3>Recent scans</h3>{scans.length ? <ScanTable d={scans.slice(0, 5)} onPick={onOpenScan} /> : <div className="empty">No scans yet. Start one from Scans &amp; analysis.</div>}</div>
+    <div className="card" style={{ marginTop: 16 }}><h3>Recent findings</h3>{findings.length ? findings.map((finding) => <FindingRow key={`${finding.scan_id}-${finding.issue_id}`} f={finding} onOpen={() => onOpenScan?.({ project_id: finding.project_id, scan_id: finding.scan_id })} projectName={finding.project_name} />) : <div className="empty">No findings in the recent scans.</div>}</div>
+  </>;
+}
+
 export function Overview() {
   const { projects, loading: projectsLoading, error: projectsError, select } = useProject();
   const nav = useNavigate();
-  const summary = useAsync(async () => {
-    if (!projects.length) return { projects: [], scans: [], findings: [], failures: [] };
-    const projectResults = await Promise.all(projects.map(async (p) => {
-      try { return { project: p, scans: await api.scans(p.project_id) }; }
-      catch (error) { return { project: p, scans: [], error }; }
-    }));
-    const projectById = Object.fromEntries(projects.map((p) => [p.project_id, p]));
-    const scans = projectResults.flatMap(({ project, scans }) => scans.map((s) => ({ ...s, project_id: project.project_id, project_name: project.name })))
-      .sort((a, b) => scanTime(b) - scanTime(a));
-    const recentScans = scans.slice(0, 5);
-    const findingResults = await Promise.all(recentScans.map(async (scan) => {
-      try { return (await api.scanIssues(scan.scan_id)).map((finding) => ({ ...finding, project_id: scan.project_id, project_name: projectById[scan.project_id]?.name || scan.project_name })); }
-      catch (error) { return [{ loadError: error.message, scan_id: scan.scan_id, project_id: scan.project_id, project_name: scan.project_name }]; }
-    }));
-    const findings = findingResults.flat().filter((x) => !x.loadError)
-      .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
-    return { projects: projectResults, scans, recentScans, findings: findings.slice(0, 8), failures: projectResults.filter((x) => x.error).map((x) => x.project.name), findingFailures: findingResults.flat().filter((x) => x.loadError).length };
-  }, [projects]);
+  const summary = useAsync(() => loadOverviewSummary(projects), [projects]);
   const openScan = (scan) => { select(scan.project_id); nav(`/findings?scan=${scan.scan_id}`); };
+  const openProject = (projectId) => { select(projectId); nav('/projects'); };
   if (projectsLoading) return <><Header title="Overview" sub="Loading your projects…" /><div className="sk" /></>;
   if (projectsError) return <><Header title="Overview" sub="Dashboard" /><div className="err" role="alert">{projectsError.message}</div></>;
   if (!projects.length) return <><Header title="Overview" sub="Your database integrity workspace" /><div className="card empty">No accessible projects yet. Create a project to begin. <button className="btn" onClick={() => nav('/projects')}>Go to projects</button></div></>;
   return (<>
     <Header title="Overview" sub="Recent activity across your accessible projects" action={<button className="btn ghost" onClick={() => nav('/projects')}>Projects</button>} />
-    <Async state={summary} empty="No recent scans yet.">{(d) => <>
-      {d.failures.length > 0 && <div className="banner" role="status">Scan history could not be loaded for: {d.failures.join(', ')}. Other project data is shown.</div>}
-      {d.findingFailures > 0 && <div className="banner" role="status">Findings could not be loaded for {d.findingFailures} recent scan(s). The remaining results are shown.</div>}
-      <div className="grid g4">
-        <div className="card stat hi"><span>Accessible projects</span><div><b>{d.projects.length}</b></div></div>
-        <div className="card stat"><span>Recent scans shown</span><div><b>{d.recentScans.length}</b></div><span className="sub">Latest five across accessible projects</span></div>
-        <div className="card stat"><span>Findings in recent scans</span><div><b>{d.recentScans?.reduce((n, s) => n + Number(s.issues_found || 0), 0) || 0}</b></div><span className="sub">Backend issue counts</span></div>
-      </div>
-      <div className="card" style={{ marginTop: 16 }}><h3>Projects</h3>{d.projects.map(({ project: p, scans: projectScans }) => {
-        const newest = latest(projectScans);
-        return <div className="row" key={p.project_id}><div className="t"><b>{p.name}</b><span>{newest ? `Latest scan #${newest.scan_id} · ${Number(newest.issues_found || 0)} issues · ${fmt(newest.finished_at || newest.started_at)}` : 'No scans yet'}</span></div>{newest ? <ScanChip s={newest.status} /> : <Chip tone="LOW">No scans</Chip>}<button className="btn ghost" onClick={() => { select(p.project_id); nav('/projects'); }}>Open project</button></div>;
-      })}</div>
-      <div className="card tbl" style={{ marginTop: 16 }}><h3>Recent scans</h3>{d.scans.length ? <ScanTable d={d.scans.slice(0, 5)} onPick={openScan} /> : <div className="empty">No scans yet. Start one from Scans &amp; analysis.</div>}</div>
-      <div className="card" style={{ marginTop: 16 }}><h3>Recent findings</h3>{d.findings.length ? d.findings.map((finding) => <FindingRow key={`${finding.scan_id}-${finding.issue_id}`} f={finding} onOpen={() => openScan({ project_id: finding.project_id, scan_id: finding.scan_id })} projectName={finding.project_name} />) : <div className="empty">No findings in the recent scans.</div>}</div>
-    </>}</Async>
+    <Async state={summary}>{(data) => <OverviewContent data={data} onOpenScan={openScan} onOpenProject={openProject} />}</Async>
   </>);
 }
 

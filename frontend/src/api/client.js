@@ -1,5 +1,6 @@
-// One place for HTTP: base URL from env, Bearer JWT, 401/403 handling. Contract: backend FRONTEND_INTEGRATION_GUIDE.md
-const BASE = import.meta.env?.VITE_API_BASE_URL || '';
+// Dev requests stay same-origin and are forwarded by Vite's /api proxy.
+// Production may set VITE_API_BASE_URL when it does not provide same-origin routing.
+const BASE = import.meta.env?.DEV ? '' : (import.meta.env?.VITE_API_BASE_URL || '');
 export const TOKEN_KEY = 'tg_token';
 
 export async function request(path, { method = 'GET', body } = {}) {
@@ -12,7 +13,7 @@ export async function request(path, { method = 'GET', body } = {}) {
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch {
-    throw new Error('Cannot reach the server. Check VITE_API_BASE_URL and that the backend is running.');
+    throw new Error('Cannot reach the server. Check the API proxy and that the backend is running.');
   }
   if (res.status === 204) return null;
   let data = null;

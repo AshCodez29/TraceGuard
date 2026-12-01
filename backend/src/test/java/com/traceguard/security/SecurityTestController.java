@@ -16,4 +16,9 @@ class SecurityTestController {
     String adminResource() {
         return "admin";
     }
+
+    @GetMapping("/api/test/error-dispatch")
+    String errorDispatchResource() {
+        return "error dispatch";
+    }
 }

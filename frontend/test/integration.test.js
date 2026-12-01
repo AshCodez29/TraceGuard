@@ -8,6 +8,7 @@ import { TOKEN_KEY } from '../src/api/client.js';
 import { canWriteProject, parseEvidenceSample, recommendationAction, recommendationFailure, recommendationStatusMessage } from '../src/pages/presentation.js';
 import { EvidenceSamples } from '../src/components/EvidenceSamples.js';
 import { RecommendationRunStatus } from '../src/components/RecommendationRunStatus.js';
+import viteConfig from '../vite.config.js';
 
 const memory = new Map();
 globalThis.sessionStorage = {
@@ -15,6 +16,12 @@ globalThis.sessionStorage = {
   setItem: (key, value) => memory.set(key, String(value)),
   removeItem: (key) => memory.delete(key),
 };
+
+test('Vite forwards API requests to the backend without removing the /api prefix', () => {
+  const proxy = viteConfig.server.proxy['/api'];
+  assert.equal(proxy.target, 'http://localhost:8080');
+  assert.equal(proxy.rewrite, undefined);
+});
 
 test('API login is public; protected scan calls use bearer JWT and the synchronous POST contract', async (t) => {
   const calls = [];
@@ -96,6 +103,25 @@ test('401 clears protected request flow through the unauthenticated event and er
   globalThis.fetch = async () => new Response(JSON.stringify({ error: 'generation_capacity_reached', message: 'Try later' }), { status: 429, headers: { 'Content-Type': 'application/json' } });
   await assert.rejects(api.generateRecommendations(4), (error) => error.status === 429 && error.code === 'generation_capacity_reached');
   assert.match(recommendationFailure({ status: 429 }), /capacity/i);
+});
+
+test('403 authorization failures remain visible and do not clear the authenticated session', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = globalThis.window;
+  t.after(() => { globalThis.fetch = originalFetch; globalThis.window = originalWindow; });
+  let eventName = null;
+  globalThis.window = { dispatchEvent: (event) => { eventName = event.type; } };
+  sessionStorage.setItem(TOKEN_KEY, 'jwt-test-value');
+  let authorization;
+  globalThis.fetch = async (_url, options) => {
+    authorization = options.headers.Authorization;
+    return new Response(JSON.stringify({ error: 'forbidden', message: 'Insufficient permissions' }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  await assert.rejects(api.schema(17), (error) => error.status === 403 && error.message === 'Insufficient permissions');
+  assert.equal(eventName, null);
+  assert.equal(authorization, 'Bearer jwt-test-value');
+  assert.equal(sessionStorage.getItem(TOKEN_KEY), 'jwt-test-value');
 });
 
 test('evidence renderer accepts JSON strings or objects, strips internal metadata, and escapes sample text', () => {

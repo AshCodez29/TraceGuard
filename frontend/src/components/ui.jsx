@@ -16,8 +16,10 @@ export const Header = ({ title, sub, action }) => (
 
 // Handles loading / error / empty for any state from useAsync
 export function Async({ state, empty = 'Nothing to show yet.', children }) {
-  if (state.error) return <div className="err" role="alert">{state.error.message}</div>;
+  if (!state || typeof state !== 'object') return <div className="err" role="alert">The data state is unavailable.</div>;
+  if (state.error) return <div className="err" role="alert">{state.error?.message || 'The request failed.'}</div>;
   if (state.loading) return <div aria-busy="true"><div className="sk" /><div className="sk" style={{ width: '70%' }} /><div className="sk" style={{ width: '85%' }} /></div>;
+  if (state.data == null) return <div className="err" role="alert">The request returned no data.</div>;
   if (Array.isArray(state.data) && !state.data.length) return <div className="empty">{empty}</div>;
   return children(state.data);
 }

@@ -109,7 +109,7 @@ class GeminiRecommendationClientTest {
                 java.util.Map.of("parentDatabase", "prod_5558675309", "relationshipName", "refresh_token_access",
                         "columnMappings", List.of(java.util.Map.of("ordinalPosition", 1,
                                 "columnName", "order_id", "referencedColumn", "password_hash"))),
-                List.of("sk_live_123456789012345678901234"));
+                List.of("sk_test_dummy_key_for_testing"));
 
         List<RecommendationContent> response = fixture.client.generate(List.of(synthetic));
 

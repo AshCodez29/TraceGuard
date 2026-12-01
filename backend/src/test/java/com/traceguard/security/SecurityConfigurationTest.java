@@ -6,6 +6,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import jakarta.servlet.DispatcherType;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
@@ -32,6 +33,19 @@ class SecurityConfigurationTest {
     @Test
     void protectedEndpointRejectsMissingToken() throws Exception {
         mockMvc.perform(get("/api/test/protected"))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void internalErrorDispatchReachesErrorHandlingButDirectRequestsStayProtected() throws Exception {
+        mockMvc.perform(get("/api/test/error-dispatch")
+                        .with(request -> {
+                            request.setDispatcherType(DispatcherType.ERROR);
+                            return request;
+                        }))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/test/error-dispatch"))
                 .andExpect(status().isUnauthorized());
     }
 

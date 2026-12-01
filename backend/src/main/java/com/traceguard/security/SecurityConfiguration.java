@@ -25,6 +25,7 @@ import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.traceguard.auth.AuthErrorResponse;
 
+import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletResponse;
 
 @Configuration
@@ -78,6 +79,10 @@ public class SecurityConfiguration {
                                     new AuthErrorResponse("forbidden", "Insufficient permissions"));
                         }))
                 .authorizeHttpRequests(authorize -> authorize
+                        // Internal error dispatches must reach Spring's error handling so controller 4xx/5xx
+                        // responses are not rewritten as an authentication failure. Direct /error requests
+                        // remain protected because their dispatcher type is REQUEST.
+                        .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         .requestMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs", "/v3/api-docs/**", "/v3/api-docs.yaml").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/auth/login").permitAll()
